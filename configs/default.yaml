@@ -1,0 +1,62 @@
+# StockMind AI — Reproducible Default Configuration
+# Default selections are provisional until Week 2 Favorita EDA verifies exact counts and dates.
+
+project:
+  name: "stockmind-ai"
+  random_seed: 42
+
+data:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  subset_path: "data/processed/favorita_subset.parquet"
+  # Selection MUST use training-period statistics only (prevent look-ahead leakage)
+  subset:
+    num_stores: 5
+    num_items: 200
+    selection_end_date: "2016-10-31"
+    stratify_by_sbc: true          # Smooth, Erratic, Intermittent, Lumpy
+    include_perishable_mix: true
+    # Restrict main modeling window after onpromotion rollout (verify exact date in Week 2)
+    start_date: "2014-04-01"
+    end_date: "2017-08-15"
+
+splits:
+  # Strict chronological splits (zero random shuffling)
+  train_end: "2016-10-31"
+  val_start: "2016-11-01"
+  val_end: "2017-03-31"
+  test_start: "2017-04-01"
+  test_end: "2017-08-15"
+  # Separate shock slice for stress-testing (do not silently drop from evaluation)
+  earthquake_date: "2016-04-16"
+
+forecasting:
+  horizons_days: [7, 14]
+  quantiles: [0.10, 0.25, 0.50, 0.75, 0.90]
+  lags_days: [1, 7, 14, 28, 56]
+  rolling_windows_days: [7, 14, 28, 56]
+
+simulation:
+  # ALL parameters below are SIMULATED / USER_INPUT (NOT observed in Favorita)
+  provenance: "SIMULATED"
+  currency_label: "units"
+  default_review_period_days: 7
+  default_lead_time_days:
+    non_perishable: 3
+    perishable: 1
+  delay_scenarios_days: [0, 1, 2]
+  annual_holding_rate: 0.25
+  perishable_spoilage_rate_daily: 0.05
+  stockout_penalty_multipliers: [0.5, 1.0, 2.0, 4.0]
+  default_stockout_penalty_multiplier: 2.0
+  unit_cost_range: [2.0, 25.0]
+  initial_inventory_days_of_mean_demand: 7
+  budget_ratios_of_unconstrained_spend: [0.60, 0.80, 1.00]
+  num_demand_scenarios: 50
+
+optimization:
+  solver: "scipy_highs"   # scipy.optimize.milp (open-source HiGHS backend)
+  integer_orders: true
+  procurement_cost_weight_alpha: 0.0  # 0.0 = pure expected holding + stockout cost under cap B
+  enforce_storage_cap: false
+  enforce_moq: false
