@@ -7,6 +7,7 @@ import json
 
 from stockmind.config import load_config
 from stockmind.data.audit import audit_raw_dataset
+from stockmind.data.eda import run_subset_eda
 from stockmind.data.etl import build_subset_parquet
 
 
@@ -14,8 +15,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="StockMind AI data engineering CLI")
     parser.add_argument(
         "command",
-        choices=["audit", "build-subset"],
-        help="Run raw CSV audit or build stratified Parquet subset",
+        choices=["audit", "build-subset", "eda"],
+        help="Run raw CSV audit, build stratified Parquet subset, or run subset EDA",
     )
     parser.add_argument("--config", default=None, help="Optional YAML config path")
     parser.add_argument(
@@ -35,6 +36,16 @@ def main() -> None:
             output_dir=data_cfg["processed_dir"],
         )
         print(json.dumps(report, indent=2))
+        return
+
+    if args.command == "eda":
+        summary = run_subset_eda(
+            subset_path=data_cfg["subset_path"],
+            output_dir=data_cfg["processed_dir"],
+            earthquake_date=cfg["splits"]["earthquake_date"],
+            train_end=cfg["splits"]["train_end"],
+        )
+        print(json.dumps(summary, indent=2))
         return
 
     manifest = build_subset_parquet(

@@ -6,82 +6,106 @@
 
 ---
 
-## Overview
+## What It Is
 
-StockMind AI is an open-source, reproducible inventory decision-support system built on real retail grocery sales data (**Corporación Favorita**). Rather than stopping at point-forecast accuracy (`MAE`/`RMSE`), it connects:
+StockMind AI is an open-source, reproducible, full-stack inventory decision-support system built on **125.5M rows of real retail grocery sales (Corporación Favorita)**. It connects:
 
-1. **Data Engineering & Validation** (`DuckDB` + `Parquet`)
-2. **Demand Forecasting** (statistical baselines + global `LightGBM`)
-3. **Probabilistic Forecasting & Calibration** (direct cumulative quantiles, empirical residual intervals, optional conformal calibration)
-4. **Inventory Risk Estimation** (stockout probability, expected unmet demand, days of coverage)
-5. **Budget-Constrained Multi-Item Optimization** (exact SAA MILP via `SciPy`/`HiGHS` with shadow-price explanations)
-6. **Chronological Backtesting & Sensitivity Simulation** (comparing heuristic, point-forecast, and probabilistic constrained policies)
-7. **Decision-Support Web App** (`FastAPI` + `Next.js` + `Recharts` + `MLflow`)
+1. **Streaming Data Engineering** (`DuckDB` → `Parquet`, audit report, SBC stratification)
+2. **Demand Forecasting** (baselines vs. Ridge, Random Forest & global LightGBM)
+3. **Probabilistic Forecasting & Calibration** (direct cumulative `P10–P90` LightGBM quantiles, crossing correction, empirical residual intervals, split CQR-SBC calibration)
+4. **Inventory Risk Estimation** (stockout probability `P(D > IP)`, expected unmet demand, days of coverage, deterministic explanations)
+5. **Budget-Constrained Multi-Item Optimization** (exact Scenario-Based SAA MILP via `SciPy`/`HiGHS`, integer orders, optional MOQ/storage caps, LP shadow price `λ*`)
+6. **Chronological Policy Backtesting** (137-day test simulation comparing heuristic, point, unconstrained-repaired, empirical-MILP, and LightGBM-MILP policies + RQ4/RQ5 sweeps)
+7. **Interactive Decision-Support Dashboard** (`FastAPI` + `SQLite` run log + `Next.js 15` + `Tailwind` + `Recharts` + `Docker Compose`)
 
 ## Data Provenance Contract
 
-Every metric and field in StockMind AI is tagged into one of four explicit tiers:
-
-- `OBSERVED` — Real historical data from Corporación Favorita (e.g., `unit_sales` as a demand proxy, `onpromotion`, `holidays_events`, `oil`).
-- `ESTIMATED` — Model outputs (e.g., quantile forecasts, SBC demand class, stockout probabilities).
-- `USER_INPUT` — Parameters entered by the decision-maker (e.g., procurement budget, custom lead times, cost overrides).
-- `SIMULATED` — Synthetic operational values absent from the sales dataset (e.g., initial stock, unit cost, holding cost, stockout penalty, delivery delays).
-
-Simulated cost reductions and stockout metrics are **experimental simulation outcomes**, not verified savings from an actual retailer.
+Every metric, table, and API response is explicitly tagged:
+- **`OBSERVED`** — Real Corporación Favorita historical data (`unit_sales`, `onpromotion`, `holidays_events`, `oil`).
+- **`ESTIMATED`** — Model outputs (forecasts, SBC classes, stockout probabilities, shadow price `λ*`).
+- **`USER_INPUT`** — User-configured budgets, penalties, lead-time offsets, and constraints.
+- **`SIMULATED`** — Synthetic operational assumptions absent from Favorita (unit costs, holding/spoilage rates, penalties, initial stock, lead times, delivery delays).
 
 ## Repository Structure
 
 ```text
 StockMindAI/
-├── configs/
-│   └── default.yaml          # Reproducible subset, split, and simulation defaults
+├── configs/default.yaml              # Reproducible subset, split & simulation config
 ├── data/
-│   ├── raw/                  # Downloaded Kaggle CSVs (gitignored)
-│   └── processed/            # Parquet tables & subset artifacts (gitignored)
+│   ├── raw/                          # Downloaded Favorita CSVs (gitignored)
+│   └── processed/                    # Parquet, JSON/MD reports, SQLite run log (gitignored)
 ├── docs/
-│   ├── data_dictionary.md    # Favorita schema, quirks, and leakage rules
-│   ├── literature_review.md  # Verified papers, matrix, and full-text reading log
-│   └── problem_spec.md       # Problem statement, RQs, math formulation, provenance
-├── notebooks/                # EDA and diagnostic notebooks
-├── src/stockmind/            # Modular Python package
-│   ├── data/                 # Ingestion, Parquet conversion, validation
-│   ├── features/             # Chronological leak-free feature engineering
-│   ├── forecasting/          # Baselines, LightGBM point & quantile models
-│   ├── optimization/         # Risk estimation, SAA MILP, driver explanations
-│   ├── simulation/           # Chronological daily policy backtester
-│   └── api/                  # FastAPI service & Pydantic schemas
-├── tests/                    # Automated Pytest suite
-├── .gitignore
-└── pyproject.toml
+│   ├── architecture.md               # Mermaid architecture, API & DB schema
+│   ├── data_dictionary.md            # Verified Favorita audit numbers & leakage rules
+│   ├── final_report.md               # Research report with real measured results
+│   ├── literature_review.md          # Literature matrix & evidence basis
+│   └── problem_spec.md               # RQs & mathematical MILP formulation
+├── frontend/                         # Next.js 15 + Tailwind + Recharts (6 pages)
+├── models/                           # Trained LightGBM point & quantile models (gitignored)
+├── src/stockmind/
+│   ├── data/                         # audit.py, etl.py, eda.py, cli.py
+│   ├── features/                     # engineering.py (anti-leakage cumulative features)
+│   ├── forecasting/                  # metrics.py, baselines.py, point_models.py, probabilistic.py
+│   ├── optimization/                 # params.py, scenarios.py, risk.py, milp.py
+│   ├── simulation/                   # engine.py, experiments.py, cli.py
+│   └── api/                          # schemas.py, store.py, service.py, main.py
+├── tests/                            # 23 automated Pytest unit & API integration tests
+├── Dockerfile.backend
+└── docker-compose.yml
 ```
 
-## Quick Start (Environment Setup)
+## Quick Start (Local)
 
-Requires Python 3.10+.
+### 1. Backend & ML Pipeline (Python 3.10+)
 
-```bash
+```powershell
 python -m venv .venv
-# Windows (PowerShell)
 .\.venv\Scripts\Activate.ps1
-# Install package in editable mode with dev tools
-pip install -e ".[dev]"
+pip install -e ".[all]"
+
+# Run full automated test suite
+pytest -v
+
+# Re-run pipeline stages (if raw Favorita CSVs are in data/raw/)
+python -m stockmind.data.cli audit
+python -m stockmind.data.cli build-subset
+python -m stockmind.data.cli eda
+python -m stockmind.forecasting.cli baselines
+python -m stockmind.forecasting.cli train-point
+python -m stockmind.forecasting.cli train-prob
+python -m stockmind.simulation.cli backtest
+
+# Start FastAPI backend on http://127.0.0.1:8000
+uvicorn stockmind.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-## Project Roadmap (12 Weeks)
+### 2. Frontend Dashboard (Node 20+)
 
-- **Week 1 (Current):** Literature validation, problem spec, repo skeleton, Kaggle access
-- **Week 2:** Favorita download, DuckDB/Parquet ETL, reproducible subset, EDA
-- **Week 3:** Leak-free features & baseline models
-- **Week 4:** Point ML forecasting (LightGBM & benchmarks)
-- **Week 5:** Probabilistic cumulative quantiles & calibration
-- **Week 6:** Inventory risk & chronological simulation engine
-- **Week 7:** Budget-constrained SAA MILP optimizer & shadow-price explanations
-- **Week 8:** Comparative backtesting, sensitivity sweeps & ablations
-- **Week 9:** FastAPI backend & SQLite/DuckDB run storage
-- **Week 10:** Next.js dashboard & What-If Simulator
-- **Week 11:** Monitoring, Docker Compose, profiling & tests
-- **Week 12:** Final academic report, demo video & portfolio kit
+```powershell
+cd frontend
+npm install
+npm run dev
+# Open http://localhost:3000
+```
+
+### 3. Docker Compose (Optional One-Command Run)
+
+```powershell
+docker compose up --build
+```
+*(Requires `data/processed/` and `models/` generated locally first.)*
+
+## Dashboard Pages
+
+| Route | Page | What It Does |
+|---|---|---|
+| `/` | Inventory Overview | KPIs, risk tier distribution, top 10 at-risk SKUs, policy cost comparison |
+| `/forecast` | Demand Forecasting | Store/item selector, 7d/14d CQR-SBC fan chart, history, LightGBM gain importance |
+| `/risk` | Stockout Risk | Filterable urgency monitor, coverage bars, deterministic explanations |
+| `/optimize` | Purchase Optimizer | Live HiGHS MILP solver under budget/MOQ/storage caps, shadow price `λ*`, SQLite log |
+| `/simulator` | What-If Simulator | Live 137-day shock replay + precomputed RQ4 penalty sensitivity sweep |
+| `/monitoring` | Monitoring & Evals | Real test metrics, quantile calibration curve, PICP-80 by SBC, drift & RQ5 |
 
 ## Dataset
 
-Primary dataset: [Corporación Favorita Grocery Sales Forecasting (Kaggle)](https://www.kaggle.com/c/favorita-grocery-sales-forecasting). You must accept the competition terms on Kaggle before downloading. Do not commit raw or processed data files to Git.
+[Corporación Favorita Grocery Sales Forecasting (Kaggle)](https://www.kaggle.com/c/favorita-grocery-sales-forecasting). Accept the competition rules before downloading; never commit raw or processed data files.

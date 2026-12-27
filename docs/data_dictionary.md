@@ -39,6 +39,19 @@ Favorita does **not** contain:
 
 All missing operational values must be generated transparently in `simulation/` and tagged `SIMULATED` or `USER_INPUT`.
 
-## Week 2 Verification Log
+## Week 2 Verification Log (VERIFIED on Local `data/raw/*.csv`, 2026-12-27)
 
-*(Record exact verified counts, SHA/size, missing %, and negative-sales counts here after running `src/stockmind/data/` ingestion.)*
+Verified via DuckDB streaming audit (`python -m stockmind.data.cli audit`):
+
+| Table | Exact Verified Rows | Date Range | Key Findings |
+|---|---|---|---|
+| `train.csv` | `125,497,040` (4.997 GB) | `2013-01-01` to `2017-08-15` | `54` stores, `4,036` unique items, `0` null `unit_sales`, `0` explicit zeros (all zero days are implicit!), `0` duplicate `(date, store_nbr, item_nbr)` keys, `7,795` negative returns (`0.0062%`). |
+| `train.onpromotion` | `21,657,651` nulls (`17.2575%`) | Rollout starts `2014-04-01` | Last null date is **exactly `2014-03-31`**; first non-null date is **exactly `2014-04-01`**! Confirms clean modeling cutoff `start_date = 2014-04-01`. |
+| `test.csv` | `3,370,464` | `2017-08-16` to `2017-08-31` | `54` stores, `3,901` unique items, `0` null `onpromotion`, `60` cold-start items not present in `train.csv`. |
+| `items.csv` | `4,100` | — | `33` families, `337` classes, `986` perishable (`24.0%`). *(Resolves earlier `~4,400` estimate: `4,036` in train + `60` cold-start in test = `4,096`; `4` items appear in neither.)* |
+| `stores.csv` | `54` | — | `22` cities, `16` states, `5` types, `17` clusters. |
+| `holidays_events.csv` | `350` | `2012-03-02` to `2017-12-26` | Exactly `12` rows with `transferred = True` and `12` rows with `type = 'Transfer'`. |
+| `oil.csv` | `1,218` | `2013-01-01` to `2017-08-31` | `43` null oil prices (plus missing weekend/holiday calendar rows). |
+| `transactions.csv` | `83,488` | `2013-01-01` to `2017-08-15` | `54` stores; training window only (must be lagged safely in Week 3). |
+
+*Note:* Because `onpromotion` is 100% null across early 2013, DuckDB's `read_csv_auto(..., sample_size=200000)` infers `onpromotion` as `VARCHAR`. ETL now uses `TRY_CAST(onpromotion AS BOOLEAN)` for safe handling.

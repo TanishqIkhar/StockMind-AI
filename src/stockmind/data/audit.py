@@ -56,9 +56,9 @@ def audit_raw_dataset(
                     SUM(CASE WHEN unit_sales IS NULL THEN 1 ELSE 0 END)::BIGINT AS null_unit_sales,
                     SUM(CASE WHEN unit_sales < 0 THEN 1 ELSE 0 END)::BIGINT AS negative_unit_sales,
                     SUM(CASE WHEN unit_sales = 0 THEN 1 ELSE 0 END)::BIGINT AS zero_unit_sales,
-                    SUM(CASE WHEN onpromotion IS NULL THEN 1 ELSE 0 END)::BIGINT AS null_onpromotion,
-                    MIN(CASE WHEN onpromotion IS NOT NULL THEN date END)::VARCHAR AS first_non_null_promo_date,
-                    MAX(CASE WHEN onpromotion IS NULL THEN date END)::VARCHAR AS last_null_promo_date,
+                    SUM(CASE WHEN TRY_CAST(onpromotion AS BOOLEAN) IS NULL THEN 1 ELSE 0 END)::BIGINT AS null_onpromotion,
+                    MIN(CASE WHEN TRY_CAST(onpromotion AS BOOLEAN) IS NOT NULL THEN date END)::VARCHAR AS first_non_null_promo_date,
+                    MAX(CASE WHEN TRY_CAST(onpromotion AS BOOLEAN) IS NULL THEN date END)::VARCHAR AS last_null_promo_date,
                     COUNT(*) - COUNT(DISTINCT (date, store_nbr, item_nbr))::BIGINT AS duplicate_keys
                 FROM read_csv_auto({train_sql}, sample_size=200000)
                 """

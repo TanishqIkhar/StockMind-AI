@@ -185,7 +185,7 @@ def build_subset_parquet(
                         store_nbr::SMALLINT AS store_nbr,
                         item_nbr::INTEGER AS item_nbr,
                         unit_sales::DOUBLE AS unit_sales,
-                        onpromotion::BOOLEAN AS onpromotion
+                        TRY_CAST(onpromotion AS BOOLEAN) AS onpromotion
                     FROM read_csv_auto({train_sql}, sample_size=200000)
                 ) TO {_sql_path(full_pq)} (FORMAT PARQUET, COMPRESSION ZSTD)
                 """
@@ -294,7 +294,7 @@ def build_subset_parquet(
                 store_nbr::INTEGER AS store_nbr,
                 item_nbr::INTEGER AS item_nbr,
                 SUM(unit_sales)::DOUBLE AS unit_sales_raw,
-                BOOL_OR(COALESCE(onpromotion, FALSE))::BOOLEAN AS onpromotion,
+                BOOL_OR(COALESCE(TRY_CAST(onpromotion AS BOOLEAN), FALSE))::BOOLEAN AS onpromotion,
                 BOOL_OR(onpromotion IS NULL)::BOOLEAN AS onpromotion_missing,
                 BOOL_OR(unit_sales < 0)::BOOLEAN AS is_return
             FROM {source_expr}
