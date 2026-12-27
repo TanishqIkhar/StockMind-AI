@@ -55,7 +55,7 @@ Default $\alpha = 0$ (minimize expected operational overage/underage cost subjec
 
 **Optional operational extensions (post-MVP):** warehouse capacity $\sum_i v_i(I_i + O_i + q_i) \le V_{\max}$ and MOQ binaries $m_i z_i \le q_i \le Q_i^{\max} z_i,\; z_i \in \{0,1\}$.
 
-**Deterministic Explainability:** The LP relaxation dual variable $\lambda^* \ge 0$ on constraint (3) gives the **budget shadow price** (expected operational cost saved per additional unit of budget). SKU explanations trace back to expected demand vs. `IP_i`, uncertainty buffer, lead time, cost ratio $p_i/h_i$, and marginal cost-saved-per-budget-unit ($\Delta\text{Cost}_i / c_i$). SHAP explains *forecast inputs only*, never optimizer logic.
+**Deterministic Explainability:** Because integer/binary MILPs do not have exact dual prices, the reported `lp_relaxation_shadow_price_approx` (alias `budget_shadow_price` in legacy JSON fields) estimates budget sensitivity via **finite-difference perturbation of the continuous LP relaxation** around constraint (3) (`δ = max(1.0, 0.01 * B)`). SKU explanations trace back to expected demand vs. `IP_i`, uncertainty buffer, lead time, cost ratio $p_i/h_i$, and marginal cost-saved-per-budget-unit ($\Delta\text{Cost}_i / c_i$). Native LightGBM TreeSHAP explains *forecast inputs only*, never optimizer logic.
 
 ## 5. Fair Policy Comparison Rule
 

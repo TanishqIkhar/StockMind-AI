@@ -13,25 +13,38 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { api, fmtNum, fmtPct, POLICY_LABELS } from "@/lib/api";
-import { ErrorState, PageHeader, ProvenanceBadge } from "@/components/UI";
+import {
+  api,
+  CHART_TOOLTIP_STYLE,
+  fmtCompact,
+  fmtNum,
+  fmtPct,
+  POLICY_LABELS,
+} from "@/lib/api";
+import {
+  ChartCard,
+  ErrorState,
+  PageHeader,
+  ProvenanceTag,
+} from "@/components/UI";
 
 const LINE_COLORS: Record<string, string> = {
-  hist_avg: "#fb7185",
-  point_lgbm: "#fbbf24",
-  prob_unconstrained_rep: "#38bdf8",
-  prob_milp: "#34d399",
+  hist_avg: "#9b1c1c",
+  point_lgbm: "#b45309",
+  prob_unconstrained_rep: "#2c6e8f",
+  prob_milp: "#124e4a",
 };
 
 export default function SimulatorPage() {
-  const [refBudget, setRefBudget] = useState<number>(300000);
-  const [budget, setBudget] = useState<number>(200000);
+  const [refBudget, setRefBudget] = useState<number>(411000);
+  const [budget, setBudget] = useState<string>("267000");
   const [penaltyMult, setPenaltyMult] = useState<number>(2.0);
   const [delayDays, setDelayDays] = useState<number>(0);
   const [demandMult, setDemandMult] = useState<number>(1.0);
   const [holdMult, setHoldMult] = useState<number>(1.0);
   const [running, setRunning] = useState<boolean>(false);
   const [simResult, setSimResult] = useState<any>(null);
+  const [baseline65, setBaseline65] = useState<Record<string, any>>({});
   const [sensitivity, setSensitivity] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -39,24 +52,37 @@ export default function SimulatorPage() {
     api
       .stores()
       .then((r) => {
-        const ref = r.reference_weekly_budget || 300000;
-        setRefBudget(Math.round(ref));
-        setBudget(Math.round(ref * 0.65));
+        const ref = Math.round(r.reference_weekly_budget || 411000);
+        setRefBudget(ref);
+        setBudget(String(Math.round((ref * 0.65) / 1000) * 1000));
       })
       .catch(() => {});
     api
       .monitoring()
-      .then((m) => setSensitivity(m.sensitivity || null))
+      .then((m) => {
+        setSensitivity(m.sensitivity || null);
+        const rows = m.backtest?.scenarios?.constrained_65pct || [];
+        const map: Record<string, any> = {};
+        rows.forEach((r: any) => {
+          map[r.policy_name] = r;
+        });
+        setBaseline65(map);
+      })
       .catch(() => {});
   }, []);
 
   async function handleRun(e?: React.FormEvent) {
     if (e) e.preventDefault();
+    const numB = Number(budget);
+    if (!Number.isFinite(numB) || numB <= 0) {
+      setError("Budget per cycle must be a positive number.");
+      return;
+    }
     setRunning(true);
     setError(null);
     try {
       const res = await api.simulate({
-        budget_per_cycle: Number(budget),
+        budget_per_cycle: numB,
         review_period_days: 7,
         stockout_penalty_multiplier: Number(penaltyMult),
         holding_rate_multiplier: Number(holdMult),
@@ -90,12 +116,12 @@ export default function SimulatorPage() {
     }
   }
 
-  // Penalty sweep grouped chart from precomputed Week 8 experiments
+  // Precomputed penalty sweep grouped bar chart
   const penChart: any[] = [];
   if (sensitivity?.penalty_multiplier_sweep) {
     const mults = Array.from(
       new Set(sensitivity.penalty_multiplier_sweep.map((r: any) => r.penalty_multiplier))
-    ).sort();
+    ).sort((a: any, b: any) => Number(a) - Number(b));
     for (const m of mults) {
       const row: any = { mult: `${m}×` };
       for (const r of sensitivity.penalty_multiplier_sweep) {
@@ -107,92 +133,139 @@ export default function SimulatorPage() {
     }
   }
 
+  // Precomputed delay sweep chart
+  const delayChart: any[] = [];
+  if (sensitivity?.delivery_delay_sweep) {
+    const delays = Array.from(
+      new Set(sensitivity.delivery_delay_sweep.map((r: any) => r.delivery_delay_days))
+    ).sort((a: any, b: any) => Number(a) - Number(b));
+    for (const d of delays) {
+      const row: any = { delay: `+${d}d` };
+      for (const r of sensitivity.delivery_delay_sweep) {
+        if (r.delivery_delay_days === d) {
+          row[r.policy_name] = Math.round(r.total_operational_cost);
+        }
+      }
+      delayChart.push(row);
+    }
+  }
+
   return (
-    <div>
+    <div className="space-y-6">
       <PageHeader
         title="What-If Inventory Simulator"
-        subtitle="Stress-test replenishment policies chronologically across budgets, demand shocks, supplier delays & cost penalties"
+        subtitle="Chronological 137-day replay on observed Favorita test demand — stress-test policies against budget caps, demand shocks, supplier delays & cost ratios"
         badges={["USER_INPUT", "OBSERVED", "SIMULATED"]}
       />
 
-      <form onSubmit={handleRun} className="card mb-6 p-5">
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-5">
+      <form onSubmit={handleRun} className="surface p-5">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
-              Budget / Cycle (Ref {fmtNum(refBudget, 0)})
+            <label
+              htmlFor="sim-budget"
+              className="mb-1 flex items-center justify-between text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-muted)]"
+            >
+              <span>Budget / Cycle</span>
+              <span className="font-mono normal-case">Ref {fmtCompact(refBudget)}</span>
             </label>
             <input
+              id="sim-budget"
               type="number"
-              min={10000}
-              step={10000}
-              className="input-dark w-full"
+              min={1}
+              step="any"
+              className="field-input tabular-nums w-full font-mono"
               value={budget}
-              onChange={(e) => setBudget(Number(e.target.value))}
+              onChange={(e) => setBudget(e.target.value)}
             />
           </div>
+
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
-              Demand Shock: <strong className="text-white">{demandMult.toFixed(2)}×</strong>
+            <label
+              htmlFor="sim-demand"
+              className="mb-1 block text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-muted)]"
+            >
+              Demand Shock:{" "}
+              <strong className="font-mono text-[var(--text-primary)]">{demandMult.toFixed(2)}×</strong>
             </label>
             <input
+              id="sim-demand"
               type="range"
               min={0.7}
               max={1.5}
               step={0.05}
               value={demandMult}
               onChange={(e) => setDemandMult(Number(e.target.value))}
-              className="mt-2 w-full accent-sky-400"
+              className="range-teal mt-2 w-full"
             />
           </div>
+
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
-              Delivery Delay: <strong className="text-white">+{delayDays}d</strong>
+            <label
+              htmlFor="sim-delay"
+              className="mb-1 block text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-muted)]"
+            >
+              Delivery Delay:{" "}
+              <strong className="font-mono text-[var(--text-primary)]">+{delayDays}d</strong>
             </label>
             <input
+              id="sim-delay"
               type="range"
               min={0}
               max={4}
               step={1}
               value={delayDays}
               onChange={(e) => setDelayDays(Number(e.target.value))}
-              className="mt-2 w-full accent-rose-400"
+              className="range-teal mt-2 w-full"
             />
           </div>
+
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
-              Stockout Penalty: <strong className="text-white">{penaltyMult}×</strong>
+            <label
+              htmlFor="sim-penalty"
+              className="mb-1 block text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-muted)]"
+            >
+              Stockout Penalty:{" "}
+              <strong className="font-mono text-[var(--text-primary)]">{penaltyMult}×</strong>
             </label>
             <input
+              id="sim-penalty"
               type="range"
               min={0.5}
               max={5.0}
               step={0.5}
               value={penaltyMult}
               onChange={(e) => setPenaltyMult(Number(e.target.value))}
-              className="mt-2 w-full accent-amber-400"
+              className="range-teal mt-2 w-full"
             />
           </div>
+
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
-              Holding Rate Mult: <strong className="text-white">{holdMult}×</strong>
+            <label
+              htmlFor="sim-holding"
+              className="mb-1 block text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-muted)]"
+            >
+              Holding Mult.:{" "}
+              <strong className="font-mono text-[var(--text-primary)]">{holdMult}×</strong>
             </label>
             <input
+              id="sim-holding"
               type="range"
               min={0.5}
               max={3.0}
               step={0.25}
               value={holdMult}
               onChange={(e) => setHoldMult(Number(e.target.value))}
-              className="mt-2 w-full accent-violet-400"
+              className="range-teal mt-2 w-full"
             />
           </div>
         </div>
-        <div className="mt-4 flex items-center justify-between border-t border-slate-800 pt-4">
-          <p className="text-xs text-slate-400">
-            Replays all 810 SKUs across the 137-day test window (~10–25s to solve 20 weekly MILP cycles).
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] pt-4">
+          <p className="text-[12px] text-[var(--text-secondary)]">
+            Replays all 810 SKUs across 137 test days (~10–25s to solve 20 weekly MILP cycles). Compares deltas against the 65% budget baseline.
           </p>
-          <button type="submit" disabled={running} className="btn-primary text-sm">
-            {running ? "Running 137-Day Simulation..." : "Run What-If Simulation"}
+          <button type="submit" disabled={running} className="btn-primary">
+            {running ? "Running 137-Day Replay…" : "Run What-If Simulation"}
           </button>
         </div>
       </form>
@@ -200,129 +273,205 @@ export default function SimulatorPage() {
       {error ? <ErrorState message={error} /> : null}
 
       {simResult ? (
-        <div className="mb-6 space-y-6">
-          <div className="card overflow-hidden">
-            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-              <h2 className="text-sm font-semibold text-white">
-                Simulated Outcome Comparison (Run #{simResult.run_id})
-              </h2>
-              <ProvenanceBadge tier="SIMULATED" />
+        <div className="space-y-5">
+          <section className="surface overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-5 py-3.5">
+              <div>
+                <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+                  Scenario Outcome vs. 65% Baseline (Run #{simResult.run_id})
+                </h2>
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  Delta shows change relative to reference 65% budget run (negative cost delta = lower cost)
+                </p>
+              </div>
+              <ProvenanceTag tier="SIMULATED" />
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-900/70 text-slate-400">
+            <div className="overflow-x-auto" tabIndex={0} aria-label="Simulation outcome comparison table">
+              <table className="w-full text-left text-[12.5px]">
+                <thead className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] uppercase tracking-[0.04em] text-[var(--text-secondary)]">
                   <tr>
-                    <th className="px-4 py-2.5">Policy</th>
-                    <th className="px-4 py-2.5 text-right">Total Op. Cost</th>
-                    <th className="px-4 py-2.5 text-right">Holding</th>
-                    <th className="px-4 py-2.5 text-right">Stockout</th>
-                    <th className="px-4 py-2.5 text-right">Fill Rate</th>
-                    <th className="px-4 py-2.5 text-right">Unmet Units</th>
-                    <th className="px-4 py-2.5 text-right">Budget Util</th>
-                    <th className="px-4 py-2.5 text-right">Violations</th>
+                    <th scope="col" className="px-4 py-2.5 font-medium">Policy</th>
+                    <th scope="col" className="px-4 py-2.5 text-right font-medium">Total Op. Cost</th>
+                    <th scope="col" className="px-4 py-2.5 text-right font-medium">Δ vs 65% Base</th>
+                    <th scope="col" className="px-4 py-2.5 text-right font-medium">Holding</th>
+                    <th scope="col" className="px-4 py-2.5 text-right font-medium">Stockout</th>
+                    <th scope="col" className="px-4 py-2.5 text-right font-medium">Fill Rate</th>
+                    <th scope="col" className="px-4 py-2.5 text-right font-medium">Budget Util</th>
+                    <th scope="col" className="px-4 py-2.5 text-right font-medium">Viol.</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {simResult.metrics.map((m: any) => (
-                    <tr key={m.policy_name}>
-                      <td className="px-4 py-2.5 font-medium text-white">
-                        {POLICY_LABELS[m.policy_name] || m.policy_name}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-sky-300">
-                        {fmtNum(m.total_operational_cost, 0)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono">{fmtNum(m.total_holding_cost, 0)}</td>
-                      <td className="px-4 py-2.5 text-right font-mono">{fmtNum(m.total_stockout_cost, 0)}</td>
-                      <td className="px-4 py-2.5 text-right font-mono text-emerald-300">
-                        {fmtPct(m.fill_rate, 2)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono">{fmtNum(m.total_unmet_demand, 0)}</td>
-                      <td className="px-4 py-2.5 text-right font-mono">
-                        {fmtPct(m.avg_budget_utilization, 1)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono">{m.budget_violations}</td>
-                    </tr>
-                  ))}
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {simResult.metrics.map((m: any) => {
+                    const baseCost = baseline65[m.policy_name]?.total_operational_cost;
+                    const delta =
+                      baseCost && baseCost > 0
+                        ? ((m.total_operational_cost - baseCost) / baseCost) * 100
+                        : null;
+                    return (
+                      <tr key={m.policy_name} className="hover:bg-[var(--bg-hover)]">
+                        <td className="px-4 py-2.5 font-medium text-[var(--text-primary)]">
+                          {POLICY_LABELS[m.policy_name] || m.policy_name}
+                        </td>
+                        <td className="tabular-nums px-4 py-2.5 text-right font-mono font-semibold">
+                          {fmtNum(m.total_operational_cost, 0)}
+                        </td>
+                        <td
+                          className={`tabular-nums px-4 py-2.5 text-right font-mono font-medium ${
+                            delta === null
+                              ? "text-[var(--text-muted)]"
+                              : delta <= 0
+                              ? "text-[var(--low-fg)]"
+                              : "text-[var(--critical-fg)]"
+                          }`}
+                        >
+                          {delta === null ? "—" : `${delta > 0 ? "+" : ""}${delta.toFixed(1)}%`}
+                        </td>
+                        <td className="tabular-nums px-4 py-2.5 text-right font-mono">
+                          {fmtNum(m.total_holding_cost, 0)}
+                        </td>
+                        <td className="tabular-nums px-4 py-2.5 text-right font-mono">
+                          {fmtNum(m.total_stockout_cost, 0)}
+                        </td>
+                        <td className="tabular-nums px-4 py-2.5 text-right font-mono font-medium text-[var(--accent-primary)]">
+                          {fmtPct(m.fill_rate, 2)}
+                        </td>
+                        <td className="tabular-nums px-4 py-2.5 text-right font-mono">
+                          {fmtPct(m.avg_budget_utilization, 1)}
+                        </td>
+                        <td className="tabular-nums px-4 py-2.5 text-right font-mono">
+                          {m.budget_violations}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
-          </div>
+          </section>
 
-          <div className="card p-5">
-            <h2 className="mb-3 text-sm font-semibold text-white">
-              Cumulative Operational Cost Trajectory (Lower is Better)
-            </h2>
-            <div className="h-72">
+          <ChartCard
+            title="Cumulative Operational Cost Trajectory"
+            subtitle="Lower curve indicates lower cumulative holding + stockout cost over 137 test days"
+            provenance="SIMULATED"
+          >
+            <div className="h-[300px] w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={trajData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1e2a42" />
-                  <XAxis dataKey="date" stroke="#94a3b8" fontSize={10} minTickGap={25} />
-                  <YAxis stroke="#94a3b8" fontSize={11} />
-                  <Tooltip
-                    formatter={(v: any) => fmtNum(Number(v), 0)}
-                    contentStyle={{
-                      background: "#0f172a",
-                      border: "1px solid #334155",
-                      borderRadius: "8px",
-                      fontSize: "12px",
-                    }}
+                <LineChart data={trajData} margin={{ top: 10, right: 16, left: 4, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="2 3" stroke="#e0ddd4" vertical={false} />
+                  <XAxis
+                    dataKey="date"
+                    tick={{ fontSize: 11, fill: "#5d6773" }}
+                    minTickGap={28}
+                    axisLine={{ stroke: "#c8c3b8" }}
+                    tickLine={false}
                   />
-                  <Legend wrapperStyle={{ fontSize: "12px" }} />
+                  <YAxis
+                    tickFormatter={(v) => fmtCompact(v)}
+                    tick={{ fontSize: 11, fill: "#5d6773" }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={CHART_TOOLTIP_STYLE}
+                    formatter={(v: any) => fmtNum(Number(v), 0)}
+                  />
+                  <Legend wrapperStyle={{ fontSize: "12px", paddingTop: "8px" }} />
                   {Object.keys(simResult.trajectories).map((pol) => (
                     <Line
                       key={pol}
                       type="monotone"
                       dataKey={pol}
                       name={POLICY_LABELS[pol] || pol}
-                      stroke={LINE_COLORS[pol] || "#a78bfa"}
+                      stroke={LINE_COLORS[pol] || "#4a3468"}
                       strokeWidth={2}
                       dot={false}
+                      isAnimationActive={false}
                     />
                   ))}
                 </LineChart>
               </ResponsiveContainer>
             </div>
-          </div>
+          </ChartCard>
         </div>
       ) : null}
 
-      {penChart.length > 0 ? (
-        <div className="card p-5">
-          <div className="mb-3 flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-white">
-                Precomputed Sensitivity: Stockout Penalty Multiplier (p/c) vs. Total Cost
-              </h2>
-              <p className="text-xs text-slate-400">
-                Week 8 RQ4 sweep at 65% budget across identical 137-day test demand
-              </p>
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        {penChart.length > 0 ? (
+          <ChartCard
+            title="Sensitivity: Stockout Penalty (p/c) vs. Op. Cost"
+            subtitle="Precomputed 137-day test sweep at 65% budget across penalty multipliers"
+            provenance="SIMULATED"
+          >
+            <div className="h-[280px] w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={penChart} margin={{ top: 10, right: 12, left: 4, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="2 3" stroke="#e0ddd4" vertical={false} />
+                  <XAxis
+                    dataKey="mult"
+                    tick={{ fontSize: 12, fill: "#4c5561" }}
+                    axisLine={{ stroke: "#c8c3b8" }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    tickFormatter={(v) => fmtCompact(v)}
+                    tick={{ fontSize: 11, fill: "#5d6773" }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={CHART_TOOLTIP_STYLE}
+                    formatter={(v: any) => fmtNum(Number(v), 0)}
+                  />
+                  <Legend wrapperStyle={{ fontSize: "11.5px", paddingTop: "6px" }} />
+                  <Bar dataKey="hist_avg" name="Hist. Avg" fill="#9b1c1c" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                  <Bar dataKey="point_lgbm" name="Point LightGBM" fill="#b45309" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                  <Bar dataKey="prob_milp" name="LightGBM + MILP" fill="#124e4a" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                </BarChart>
+              </ResponsiveContainer>
             </div>
-            <ProvenanceBadge tier="SIMULATED" />
-          </div>
-          <div className="h-72">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={penChart}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e2a42" />
-                <XAxis dataKey="mult" stroke="#94a3b8" fontSize={12} />
-                <YAxis stroke="#94a3b8" fontSize={11} />
-                <Tooltip
-                  formatter={(v: any) => fmtNum(Number(v), 0)}
-                  contentStyle={{
-                    background: "#0f172a",
-                    border: "1px solid #334155",
-                    borderRadius: "8px",
-                    fontSize: "12px",
-                  }}
-                />
-                <Legend wrapperStyle={{ fontSize: "12px" }} />
-                <Bar dataKey="hist_avg" name="Hist. Avg" fill="#fb7185" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="point_lgbm" name="Point LightGBM" fill="#fbbf24" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="prob_milp" name="LightGBM Quant + MILP" fill="#34d399" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      ) : null}
+          </ChartCard>
+        ) : null}
+
+        {delayChart.length > 0 ? (
+          <ChartCard
+            title="Sensitivity: Supplier Delivery Delay vs. Op. Cost"
+            subtitle="Precomputed 137-day test sweep at 65% budget across lead-time delays"
+            provenance="SIMULATED"
+          >
+            <div className="h-[280px] w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={delayChart} margin={{ top: 10, right: 12, left: 4, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="2 3" stroke="#e0ddd4" vertical={false} />
+                  <XAxis
+                    dataKey="delay"
+                    tick={{ fontSize: 12, fill: "#4c5561" }}
+                    axisLine={{ stroke: "#c8c3b8" }}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    domain={["dataMin - 200000", "dataMax + 200000"]}
+                    tickFormatter={(v) => fmtCompact(v)}
+                    tick={{ fontSize: 11, fill: "#5d6773" }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={CHART_TOOLTIP_STYLE}
+                    formatter={(v: any) => fmtNum(Number(v), 0)}
+                  />
+                  <Legend wrapperStyle={{ fontSize: "11.5px", paddingTop: "6px" }} />
+                  <Bar dataKey="hist_avg" name="Hist. Avg" fill="#9b1c1c" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                  <Bar dataKey="point_lgbm" name="Point LightGBM" fill="#b45309" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                  <Bar dataKey="prob_milp" name="LightGBM + MILP" fill="#124e4a" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+            <p className="mt-2 text-[11px] text-[var(--text-muted)]">
+              Note: Y-axis starts above 0 to reveal inter-policy gaps across +0d, +1d, and +2d supplier delivery delays.
+            </p>
+          </ChartCard>
+        ) : null}
+      </div>
     </div>
   );
 }

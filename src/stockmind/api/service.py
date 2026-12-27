@@ -7,21 +7,44 @@ daily policy simulations on POST /api/simulate.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
 from stockmind.api.schemas import OptimizeRequest, SimulateRequest
 from stockmind.api.store import RunHistoryStore
 from stockmind.config import DataProvenance, load_config
+from stockmind.features.engineering import (
+    CATEGORICAL_COLS,
+    build_cumulative_dataset,
+    get_feature_columns,
+)
 from stockmind.optimization.milp import solve_budget_milp
 from stockmind.optimization.params import build_sku_parameters
 from stockmind.optimization.risk import estimate_sku_risk
 from stockmind.optimization.scenarios import quantiles_to_scenarios
 from stockmind.simulation.engine import simulate_policy
+
+
+def _clean_float(val: Any, fallback: float = 0.0, digits: int = 2) -> float:
+    try:
+        f = float(val)
+        if not np.isfinite(f):
+            return round(float(fallback), digits)
+        return round(f, digits)
+    except (TypeError, ValueError):
+        return round(float(fallback), digits)
+
+
+def _deterministic_sku_draw(date_key: str, store_nbr: int, item_nbr: int, salt: str) -> float:
+    """Stable [0, 1) hash draw keyed by (origin_date, store, item) so filters stay consistent."""
+    digest = hashlib.blake2b(f"{date_key}|{store_nbr}|{item_nbr}|{salt}".encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") / float(1 << 64)
 
 
 class StockMindService:
@@ -44,6 +67,8 @@ class StockMindService:
         self.test_demand_matrix: np.ndarray | None = None
         self.fc_by_date_7d: dict[pd.Timestamp, dict[str, np.ndarray]] = {}
         self.ref_weekly_spend: float = 0.0
+        self._boosters: dict[int, lgb.Booster | None] = {}
+        self._cat_categories: dict[str, list[Any]] = {}
 
         self._load_artifacts()
 
@@ -60,6 +85,11 @@ class StockMindService:
 
         self.panel = pd.read_parquet(sub_path)
         self.panel["date"] = pd.to_datetime(self.panel["date"])
+        train_slice = self.panel[self.panel["date"] <= pd.Timestamp(self.cfg["splits"]["train_end"])]
+        for col in CATEGORICAL_COLS:
+            if col in train_slice.columns:
+                vals = sorted(train_slice[col].dropna().unique().tolist(), key=lambda x: str(x))
+                self._cat_categories[col] = vals
         self.sku_params = build_sku_parameters(
             self.panel,
             train_end=self.cfg["splits"]["train_end"],
@@ -143,7 +173,7 @@ class StockMindService:
     def health(self) -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "data_ready": self.panel is not None,
             "models_ready": self.prob_7d is not None and self.point_7d is not None,
             "experiments_ready": (self.processed_dir / "backtest_results.json").exists(),
@@ -184,7 +214,8 @@ class StockMindService:
         lead_time_offset_days: int = 0,
         num_scenarios: int = 15,
         use_empirical_quantiles: bool = False,
-    ) -> tuple[str, pd.DataFrame, np.ndarray]:
+        use_cqr_calibrated_tails: bool = False,
+    ) -> tuple[str, pd.DataFrame, np.ndarray, str]:
         if self.sku_params is None or self.panel is None:
             raise RuntimeError("Dataset artifacts not loaded")
 
@@ -213,16 +244,29 @@ class StockMindService:
         if lead_time_offset_days:
             df["lead_time_days"] = (df["lead_time_days"] + lead_time_offset_days).clip(lower=1)
 
-        # Simulate realistic current on-hand stock strictly <= origin_date (deterministic draw
-        # centered on ~55–95% of initial coverage so Critical/High/Medium/Low tiers are authentic)
-        rng = np.random.default_rng(int(dt.strftime("%Y%m%d")) % 100000)
-        factor = rng.uniform(0.30, 1.35, size=len(df))
+        # Simulate realistic current on-hand stock keyed deterministically by (origin_date, store, item)
+        # so filtering by store NEVER alters a SKU's inventory. Spread spans ~0.25x to 2.15x of
+        # horizon demand (realistic operating cycle yielding balanced Critical/High/Medium/Low tiers).
+        factors = np.array(
+            [
+                0.25 + 1.90 * _deterministic_sku_draw(sel_date, int(s), int(it), "on_hand")
+                for s, it in zip(df["store_nbr"], df["item_nbr"])
+            ],
+            dtype=float,
+        )
+        pipe_draws = np.array(
+            [
+                _deterministic_sku_draw(sel_date, int(s), int(it), "on_order")
+                for s, it in zip(df["store_nbr"], df["item_nbr"])
+            ],
+            dtype=float,
+        )
         df["on_hand"] = np.maximum(
-            np.round(df["train_mean_daily"].to_numpy(dtype=float) * horizon_days * 0.75 * factor), 0.0
+            np.round(df["train_mean_daily"].to_numpy(dtype=float) * horizon_days * factors), 0.0
         ).astype(int)
         df["on_order"] = np.where(
-            rng.random(len(df)) < 0.20,
-            np.maximum(np.round(df["train_mean_daily"].to_numpy(dtype=float) * 2.0), 0.0),
+            pipe_draws < 0.25,
+            np.maximum(np.round(df["train_mean_daily"].to_numpy(dtype=float) * 2.5), 0.0),
             0.0,
         ).astype(int)
 
@@ -233,12 +277,22 @@ class StockMindService:
         )
         aligned = sub_pr.reindex(idx)
 
-        q_cols = (
-            ["emp_q10", "emp_q25", "emp_q50", "emp_q75", "emp_q90"]
-            if use_empirical_quantiles
-            else ["lgbm_q10", "lgbm_q25", "lgbm_q50", "lgbm_q75", "lgbm_q90"]
-        )
+        if use_empirical_quantiles:
+            q_cols = ["emp_q10", "emp_q25", "emp_q50", "emp_q75", "emp_q90"]
+            q_source = "empirical_residual"
+        else:
+            q_cols = ["lgbm_q10", "lgbm_q25", "lgbm_q50", "lgbm_q75", "lgbm_q90"]
+            q_source = "lgbm_quantile_raw"
         q_mat = aligned[q_cols].to_numpy(dtype=float)
+        if use_cqr_calibrated_tails and not use_empirical_quantiles:
+            if "cqr_sbc_q10" in aligned.columns and "cqr_sbc_q90" in aligned.columns:
+                c10 = aligned["cqr_sbc_q10"].to_numpy(dtype=float)
+                c90 = aligned["cqr_sbc_q90"].to_numpy(dtype=float)
+                q_mat[:, 0] = np.where(np.isnan(c10), q_mat[:, 0], c10)
+                q_mat[:, 4] = np.where(np.isnan(c90), q_mat[:, 4], c90)
+                q_mat = np.sort(q_mat, axis=1)
+                q_source = "lgbm_cqr_sbc_tails"
+
         fallback = df["train_mean_daily"].to_numpy(dtype=float) * horizon_days
         fb_mat = np.repeat(fallback[:, None], len(q_cols), axis=1)
         q_mat = np.where(np.isnan(q_mat), fb_mat, np.maximum(q_mat, 0.0))
@@ -250,7 +304,7 @@ class StockMindService:
         scenarios = quantiles_to_scenarios(
             q_mat, q_probs=self.cfg["forecasting"]["quantiles"], num_scenarios=num_scenarios
         )
-        return sel_date, df, scenarios
+        return sel_date, df, scenarios, q_source
 
     def get_risk_table(
         self,
@@ -259,7 +313,7 @@ class StockMindService:
         origin_date: str | None = None,
         min_stockout_prob: float = 0.0,
     ) -> dict[str, Any]:
-        sel_date, df, scenarios = self._build_snapshot_at_origin(
+        sel_date, df, scenarios, q_source = self._build_snapshot_at_origin(
             origin_date=origin_date,
             horizon_days=horizon_days,
             store_nbr=store_nbr,
@@ -291,7 +345,7 @@ class StockMindService:
                 if len(risk_df)
                 else 0.0,
             },
-            "items": risk_df.head(250).to_dict(orient="records"),
+            "items": risk_df.to_dict(orient="records"),
         }
 
     def get_overview(self) -> dict[str, Any]:
@@ -339,6 +393,103 @@ class StockMindService:
             "available_origin_dates": self.get_origin_dates(7)[-20:],
         }
 
+    def _get_booster(self, horizon_days: int) -> lgb.Booster | None:
+        if horizon_days not in self._boosters:
+            path = self.models_dir / f"lgbm_point_{horizon_days}d.txt"
+            if path.exists():
+                try:
+                    self._boosters[horizon_days] = lgb.Booster(model_file=str(path))
+                except Exception:
+                    self._boosters[horizon_days] = None
+            else:
+                self._boosters[horizon_days] = None
+        return self._boosters[horizon_days]
+
+    def _compute_sku_shap_drivers(
+        self,
+        store_nbr: int,
+        item_nbr: int,
+        horizon_days: int = 7,
+        origin_date: str | None = None,
+        top_k: int = 10,
+    ) -> dict[str, Any] | None:
+        """Compute exact native LightGBM TreeSHAP contributions for one SKU origin.
+
+        Uses LightGBM's built-in C++ pred_contrib=True (no external `shap` dependency needed).
+        Explains ONLY forecast model inputs — never optimizer allocation logic.
+        """
+        booster = self._get_booster(horizon_days)
+        if booster is None or self.panel is None:
+            return None
+        sku_panel = self.panel[
+            (self.panel["store_nbr"] == store_nbr) & (self.panel["item_nbr"] == item_nbr)
+        ].copy()
+        if len(sku_panel) < 60:
+            return None
+        try:
+            ds = build_cumulative_dataset(
+                panel_df=sku_panel,
+                horizon_days=horizon_days,
+                lags=self.cfg["forecasting"]["lags_days"],
+                rolling_windows=self.cfg["forecasting"]["rolling_windows_days"],
+                filter_launched=True,
+            )
+            if ds.empty:
+                return None
+            if origin_date is not None:
+                match = ds[ds["origin_date"] == pd.Timestamp(origin_date)]
+                row_df = match.iloc[[-1]] if not match.empty else ds.iloc[[-1]]
+            else:
+                row_df = ds.iloc[[-1]]
+
+            feat_names = booster.feature_name()
+            available_cols = get_feature_columns(ds)
+            X = row_df[[c for c in feat_names if c in available_cols or c in row_df.columns]].copy()
+            for col in feat_names:
+                if col not in X.columns:
+                    X[col] = np.nan
+            X = X[feat_names]
+            for col in CATEGORICAL_COLS:
+                if col in X.columns:
+                    cats = self._cat_categories.get(col)
+                    if cats:
+                        X[col] = pd.Categorical(X[col], categories=cats)
+                    else:
+                        X[col] = X[col].astype("category")
+
+            contrib = booster.predict(X, pred_contrib=True)[0]
+            base_value = float(contrib[-1])
+            shap_vals = contrib[:-1]
+            pred_value = float(base_value + np.sum(shap_vals))
+
+            pairs = []
+            for fname, sval in zip(feat_names, shap_vals):
+                fval = row_df[fname].iloc[0] if fname in row_df.columns else None
+                fval_clean: Any = None
+                if fval is not None and pd.notna(fval):
+                    fval_clean = round(float(fval), 2) if isinstance(fval, (int, float, np.number)) else str(fval)
+                pairs.append(
+                    {
+                        "feature": fname,
+                        "shap_value": round(float(sval), 3),
+                        "abs_shap": abs(float(sval)),
+                        "feature_value": fval_clean,
+                        "direction": "up" if sval >= 0 else "down",
+                    }
+                )
+            pairs.sort(key=lambda r: r["abs_shap"], reverse=True)
+            for p in pairs:
+                p.pop("abs_shap", None)
+            return {
+                "origin_date": pd.Timestamp(row_df["origin_date"].iloc[0]).strftime("%Y-%m-%d"),
+                "base_value": round(base_value, 2),
+                "predicted_value": round(max(0.0, pred_value), 2),
+                "method": "LightGBM native TreeSHAP (pred_contrib=True)",
+                "top_drivers": pairs[:top_k],
+            }
+        except Exception:
+            return None
+
     def get_forecast_detail(
         self,
         store_nbr: int,
@@ -364,27 +515,34 @@ class StockMindService:
         pt = self.point_7d if horizon_days == 7 else self.point_14d
         fc_rows: list[dict[str, Any]] = []
         if pr is not None:
-            sub = pr[(pr["store_nbr"] == store_nbr) & (pr["item_nbr"] == item_nbr)].sort_values("origin_date")
+            sub = pr[(pr["store_nbr"] == store_nbr) & (pr["item_nbr"] == item_nbr)].sort_values("origin_date").copy()
             if pt is not None:
-                sub_pt = pt[(pt["store_nbr"] == store_nbr) & (pt["item_nbr"] == item_nbr) & (pt["split"] == "test")][
-                    ["origin_date", "pred_lightgbm_point", "pred_moving_avg_28d"]
-                ]
+                sub_pt = pt[
+                    (pt["store_nbr"] == store_nbr)
+                    & (pt["item_nbr"] == item_nbr)
+                    & (pt["split"] == "test")
+                ][["origin_date", "pred_lightgbm_point", "pred_moving_avg_28d"]].copy()
+                # Avoid _x/_y collision when prob parquet already carries pred_lightgbm_point
+                drop_cols = [c for c in ("pred_lightgbm_point", "pred_moving_avg_28d") if c in sub.columns]
+                if drop_cols:
+                    sub = sub.drop(columns=drop_cols)
                 sub = sub.merge(sub_pt, on="origin_date", how="left")
             for _, r in sub.iterrows():
+                p50_val = _clean_float(r["lgbm_q50"], 0.0, 2)
                 fc_rows.append(
                     {
                         "origin_date": r["origin_date"].strftime("%Y-%m-%d"),
                         "target_end_date": pd.Timestamp(r["target_end_date"]).strftime("%Y-%m-%d"),
-                        "actual_cum": round(float(r["target_cum"]), 2),
-                        "lgbm_point": round(float(r.get("pred_lightgbm_point", r["lgbm_q50"])), 2),
-                        "ma28_point": round(float(r.get("pred_moving_avg_28d", 0.0)), 2),
-                        "p10": round(float(r["lgbm_q10"]), 2),
-                        "p25": round(float(r["lgbm_q25"]), 2),
-                        "p50": round(float(r["lgbm_q50"]), 2),
-                        "p75": round(float(r["lgbm_q75"]), 2),
-                        "p90": round(float(r["lgbm_q90"]), 2),
-                        "cqr_p10": round(float(r.get("cqr_sbc_q10", r["lgbm_q10"])), 2),
-                        "cqr_p90": round(float(r.get("cqr_sbc_q90", r["lgbm_q90"])), 2),
+                        "actual_cum": _clean_float(r["target_cum"], 0.0, 2),
+                        "lgbm_point": _clean_float(r.get("pred_lightgbm_point"), p50_val, 2),
+                        "ma28_point": _clean_float(r.get("pred_moving_avg_28d"), 0.0, 2),
+                        "p10": _clean_float(r["lgbm_q10"], 0.0, 2),
+                        "p25": _clean_float(r["lgbm_q25"], 0.0, 2),
+                        "p50": p50_val,
+                        "p75": _clean_float(r["lgbm_q75"], 0.0, 2),
+                        "p90": _clean_float(r["lgbm_q90"], 0.0, 2),
+                        "cqr_p10": _clean_float(r.get("cqr_sbc_q10"), _clean_float(r["lgbm_q10"]), 2),
+                        "cqr_p90": _clean_float(r.get("cqr_sbc_q90"), _clean_float(r["lgbm_q90"]), 2),
                     }
                 )
 
@@ -393,6 +551,14 @@ class StockMindService:
             pt_meta["horizons"][f"{horizon_days}d"]["lgbm_top_features_gain"]
             if pt_meta
             else []
+        )
+        latest_origin = fc_rows[-1]["origin_date"] if fc_rows else None
+        shap_info = self._compute_sku_shap_drivers(
+            store_nbr=store_nbr,
+            item_nbr=item_nbr,
+            horizon_days=horizon_days,
+            origin_date=latest_origin,
+            top_k=10,
         )
 
         return {
@@ -413,10 +579,11 @@ class StockMindService:
             "history_daily": hist_tail.to_dict(orient="records"),
             "cumulative_forecasts_test": fc_rows,
             "lgbm_top_features_gain": top_feats,
+            "shap_drivers": shap_info,
         }
 
     def run_optimization(self, req: OptimizeRequest) -> dict[str, Any]:
-        sel_date, df, scenarios = self._build_snapshot_at_origin(
+        sel_date, df, scenarios, q_source = self._build_snapshot_at_origin(
             origin_date=req.origin_date,
             horizon_days=req.horizon_days,
             store_nbr=req.store_nbr,
@@ -425,6 +592,7 @@ class StockMindService:
             lead_time_offset_days=req.lead_time_offset_days,
             num_scenarios=req.num_scenarios,
             use_empirical_quantiles=req.use_empirical_quantiles,
+            use_cqr_calibrated_tails=req.use_cqr_calibrated_tails,
         )
         # Attach pre-order risk before solving
         risk_df = estimate_sku_risk(df, scenarios, horizon_days=req.horizon_days)
@@ -453,6 +621,24 @@ class StockMindService:
 
         orders = res.orders_df.copy()
         ordered_count = int((orders["order_qty"] > 0).sum())
+        # Aggregate spend by product family for allocation visualization
+        fam_alloc = (
+            orders[orders["order_qty"] > 0]
+            .groupby("family", as_index=False)
+            .agg(spend=("spend", "sum"), units=("order_qty", "sum"), cost_saved=("expected_cost_saved", "sum"), skus=("item_nbr", "count"))
+            .sort_values("spend", ascending=False)
+            .head(10)
+            .round(2)
+            .to_dict(orient="records")
+        )
+        sbc_alloc = (
+            orders.groupby("sbc_class", as_index=False)
+            .agg(spend=("spend", "sum"), units=("order_qty", "sum"), cost_saved=("expected_cost_saved", "sum"), skus=("item_nbr", "count"))
+            .sort_values("spend", ascending=False)
+            .round(2)
+            .to_dict(orient="records")
+        )
+
         return {
             "run_id": run_id,
             "provenance": {
@@ -460,6 +646,7 @@ class StockMindService:
                 "budget_and_overrides": DataProvenance.USER_INPUT.value,
                 "inventory_and_costs": DataProvenance.SIMULATED.value,
             },
+            "quantile_source": q_source,
             "origin_date": sel_date,
             "status": res.status,
             "feasible": res.feasible,
@@ -472,11 +659,18 @@ class StockMindService:
             "expected_holding_cost": res.expected_holding_cost,
             "expected_stockout_cost": res.expected_stockout_cost,
             "unconstrained_expected_cost": res.unconstrained_expected_cost,
+            "unconstrained_budget_needed": res.unconstrained_budget_needed,
+            "baseline_repaired_cost": res.baseline_repaired_cost,
+            "baseline_repaired_spend": res.baseline_repaired_spend,
             "budget_shadow_price": res.budget_shadow_price,
+            "lp_relaxation_shadow_price_approx": res.budget_shadow_price,
+            "shadow_price_method": res.shadow_price_method,
             "skus_total": int(len(orders)),
             "skus_ordered": ordered_count,
             "constraints_checked": res.constraints_checked,
-            "recommendations": orders.head(200).to_dict(orient="records"),
+            "allocation_by_family": fam_alloc,
+            "allocation_by_sbc": sbc_alloc,
+            "recommendations": orders.to_dict(orient="records"),
         }
 
     def run_what_if_simulation(self, req: SimulateRequest) -> dict[str, Any]:
@@ -579,4 +773,33 @@ class StockMindService:
             "backtest": backtest,
             "sensitivity": sensitivity,
             "monthly_test_drift_7d": drift_rows,
+        }
+
+    def get_methodology_summary(self) -> dict[str, Any]:
+        """Serve honest provenance, limitations, dataset subset explanation, and evidence notes."""
+        manifest = self._read_json("subset_manifest.json")
+        return {
+            "title": "StockMind AI",
+            "academic_title": "A Decision-Oriented Framework for Retail Inventory Optimization Using Probabilistic Machine Learning Forecasts Under Budget and Operational Constraints",
+            "dataset": {
+                "name": "Corporación Favorita Grocery Sales Forecasting (Kaggle)",
+                "raw_train_rows": 125_497_040,
+                "modeling_window": "2014-04-01 to 2017-08-15",
+                "subset_manifest": manifest,
+                "active_pairs_note": "Out of 5 stores × 200 stratified items (1,000 possible pairs), 810 pairs had observed positive sales prior to the selection cutoff (2016-10-31); the remaining 190 pairs were never stocked or sold at those stores.",
+            },
+            "provenance_contract": [
+                {"tier": "OBSERVED", "description": "Real historical Corporación Favorita sales, promos, holidays, oil, and metadata."},
+                {"tier": "ESTIMATED", "description": "LightGBM forecasts, CQR-SBC calibrated bands, TreeSHAP drivers, stockout risk, LP-relaxation sensitivity approx."},
+                {"tier": "USER_INPUT", "description": "Interactive budget caps, horizons, penalties, holding rates, shock multipliers, and MOQ/storage constraints."},
+                {"tier": "SIMULATED", "description": "Synthetic unit costs, holding/spoilage rates, stockout penalties, lead times, MOQs, volumes, and snapshot on-hand stock."},
+            ],
+            "limitations": [
+                "Observed sales censor true lost demand during historical stockouts.",
+                "lp_relaxation_shadow_price_approx is a finite-difference continuous LP-relaxation sensitivity estimate — NOT an exact dual variable of the integer/binary MILP.",
+                "Precomputed RQ5 Spearman ρ=1.0 (n=3 models) is purely illustrative and statistically underpowered; budget-regime reversals (point_rf beating point_lgbm at 85% and 110%) carry the primary insight.",
+                "Simulated operational cost reductions are controlled benchmark outcomes, never verified retailer savings.",
+                "Single-cycle myopic MILP (α=0) slightly under-spends intermediate budgets compared with rolling multi-period stochastic programming.",
+                "Five core paywalled literature references were reviewed from abstracts/RePEc metadata only.",
+            ],
         }

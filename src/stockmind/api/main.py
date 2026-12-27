@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from typing import Any
 
@@ -13,20 +14,23 @@ from stockmind.api.service import StockMindService
 
 app = FastAPI(
     title="StockMind AI API",
-    version="0.1.0",
+    version="0.2.0",
     description="Probabilistic Demand Forecasting & Budget-Constrained Inventory Optimization API",
 )
 
+_default_origins = "http://localhost:3000,http://127.0.0.1:3000"
+_cors_origins = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", _default_origins).split(",")
+    if o.strip() and o.strip() != "*"
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "*",
-    ],
+    allow_origins=_cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept"],
 )
 
 
@@ -117,3 +121,8 @@ def simulate(req: SimulateRequest) -> dict[str, Any]:
 @app.get("/api/monitoring")
 def monitoring() -> dict[str, Any]:
     return get_service().get_monitoring_and_experiments()
+
+
+@app.get("/api/methodology")
+def methodology() -> dict[str, Any]:
+    return get_service().get_methodology_summary()

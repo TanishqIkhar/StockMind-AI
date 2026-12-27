@@ -66,12 +66,13 @@ def estimate_sku_risk(
         tiers.append(tier)
         spread = float(p90_demand[i] - p10_demand[i])
         parts = []
-        if days_cov[i] <= lead_times[i]:
-            parts.append(f"Coverage ({days_cov[i]:.1f}d) ≤ lead time ({lead_times[i]}d)")
+        days_cov_disp = round(float(days_cov[i]), 1)
+        if days_cov_disp <= lead_times[i]:
+            parts.append(f"Coverage ({days_cov_disp:.1f}d) ≤ lead time ({lead_times[i]}d)")
         elif stockout_prob[i] >= 0.35:
             parts.append(f"{100*stockout_prob[i]:.0f}% chance {horizon_days}d demand exceeds stock ({ip[i]:.0f})")
         else:
-            parts.append(f"Buffer covers ~{days_cov[i]:.1f}d at expected demand ({exp_daily[i]:.1f}/d)")
+            parts.append(f"Buffer covers ~{days_cov_disp:.1f}d at expected demand ({exp_daily[i]:.1f}/d)")
         if spread > max(exp_demand[i] * 0.8, 10.0):
             parts.append(f"high uncertainty (P90−P10 = {spread:.1f})")
         reasons.append("; ".join(parts))
@@ -82,7 +83,7 @@ def estimate_sku_risk(
     df["stockout_probability"] = np.round(stockout_prob, 4)
     df["expected_unmet_demand"] = np.round(exp_unmet, 2)
     df["expected_excess_stock"] = np.round(exp_excess, 2)
-    df["days_of_coverage"] = np.round(days_cov, 2)
+    df["days_of_coverage"] = np.round(days_cov, 1)
     df["safety_gap_p90"] = np.round(safety_gap, 2)
     df["urgency_tier"] = tiers
     df["risk_explanation"] = reasons

@@ -11,7 +11,8 @@ Formulation (see docs/problem_spec.md):
       q_i >= 0 integer (configurable), u_{i,s} >= 0, w_{i,s} >= 0
 
 Also computes:
-- LP-relaxation budget shadow price lambda* >= 0 (marginal expected cost reduction per $1 budget)
+- Finite-difference LP-relaxation budget sensitivity approximation (NOT an exact MILP dual)
+- Unconstrained newsvendor & proportional-repair baseline comparison on identical scenarios
 - Per-SKU marginal cost-saved-per-dollar-spent ratio & deterministic reason breakdown
 - Zero LLM hallucination: every explanation traces strictly to mathematical quantities.
 """
@@ -46,6 +47,10 @@ class OptimizationResult:
     budget_shadow_price: float
     orders_df: pd.DataFrame
     constraints_checked: dict[str, Any]
+    shadow_price_method: str = "lp_relaxation_finite_diff_approx"
+    unconstrained_budget_needed: float = 0.0
+    baseline_repaired_cost: float = 0.0
+    baseline_repaired_spend: float = 0.0
 
 
 def _expected_sku_cost(
@@ -198,9 +203,16 @@ def solve_budget_milp(
     ubs = [ub1, ub2, np.array([budget])]
 
     # Optional storage constraint: sum_i v_i * (IP_i + q_i) <= V_max
+    storage_infeasible_msg: str | None = None
     if storage_capacity is not None and "unit_volume" in df.columns:
         v = np.maximum(df["unit_volume"].to_numpy(dtype=float), 0.0)
-        rem_cap = float(storage_capacity) - float(np.dot(v, ip))
+        used_vol = float(np.dot(v, ip))
+        rem_cap = float(storage_capacity) - used_vol
+        if rem_cap < -1e-6:
+            storage_infeasible_msg = (
+                f"infeasible_storage: current inventory volume ({used_vol:,.1f}) "
+                f"exceeds storage_capacity ({float(storage_capacity):,.1f})"
+            )
         row_v = csc_matrix((v, (np.zeros(n, dtype=int), np.arange(n))), shape=(1, n_vars))
         rows_A.append(row_v)
         lbs.append(np.array([-np.inf]))
@@ -244,26 +256,37 @@ def solve_budget_milp(
     if use_z:
         integrality[n_q + 2 * n_uw :] = 1
 
-    res = milp(
-        c=obj,
-        integrality=integrality,
-        bounds=Bounds(var_lb, var_ub),
-        constraints=LinearConstraint(A, lb_all, ub_all),
-        options={"mip_rel_gap": 0.002, "time_limit": 2.5},
-    )
-
-    feasible = bool(res.success and res.x is not None)
-    if not feasible:
+    if storage_infeasible_msg is not None:
+        feasible = False
         q_opt = np.zeros(n, dtype=float)
-        status = f"infeasible_or_failed: {res.message}"
+        status = storage_infeasible_msg
     else:
-        q_opt = np.maximum(res.x[:n_q], 0.0)
-        if integer_orders:
-            q_opt = np.round(q_opt)
-        status = "optimal"
+        res = milp(
+            c=obj,
+            integrality=integrality,
+            bounds=Bounds(var_lb, var_ub),
+            constraints=LinearConstraint(A, lb_all, ub_all),
+            options={"mip_rel_gap": 0.002, "time_limit": 2.5},
+        )
 
-    # Compute exact per-SKU costs & unconstrained reference
+        feasible = bool(res.success and res.x is not None)
+        if not feasible:
+            q_opt = np.zeros(n, dtype=float)
+            status = f"infeasible_or_failed: {res.message}"
+        else:
+            q_opt = np.maximum(res.x[:n_q], 0.0)
+            if integer_orders:
+                q_opt = np.round(q_opt)
+            status = "optimal"
+
+    # Compute exact per-SKU costs & unconstrained + repaired newsvendor references
     q_uncon = solve_unconstrained_newsvendor(ip, scenarios, h, p, c, integer_orders=integer_orders, alpha=alpha)
+    uncon_budget_needed = float(np.dot(c, q_uncon))
+    q_rep = repair_orders_to_budget(q_uncon, c, budget, integer_orders=integer_orders)
+    rep_spend = float(np.dot(c, q_rep))
+    rep_tot = float(
+        sum(_expected_sku_cost(q_rep[i], ip[i], scenarios[i], h[i], p[i], c[i], alpha)[0] for i in range(n))
+    )
     q_p50_ref = np.maximum(np.median(scenarios, axis=1) - ip, 0.0)
 
     exp_tot = 0.0
@@ -316,16 +339,23 @@ def solve_budget_milp(
             drivers.append(f"saves {roi_avg:.2f} cost/unit-spend")
         reasons.append("; ".join(drivers))
 
-    # Estimate budget shadow price via finite-difference LP relaxation (fast & exact for Saa!)
+    # Estimate marginal budget sensitivity via finite-difference continuous LP relaxation.
+    # NOTE: Integer/MOQ MILPs do not have exact dual prices; this is strictly an approximation.
     shadow_price = 0.0
     total_spend = float(np.dot(c, q_opt))
-    if compute_shadow_price and feasible and total_spend >= budget - max(c.min(), 1.0):
+    shadow_method = (
+        "lp_relaxation_finite_diff_approx (relaxes integer q and binary MOQ z)"
+        if use_z
+        else "lp_relaxation_finite_diff_approx (relaxes integer q)"
+    )
+    if compute_shadow_price and feasible and budget > 0:
         delta = max(1.0, budget * 0.01)
         res_lp = milp(
             c=obj,
             integrality=np.zeros(n_vars, dtype=int),
             bounds=Bounds(var_lb, var_ub),
             constraints=LinearConstraint(A, lb_all, ub_all),
+            options={"time_limit": 1.5},
         )
         ub_plus = ub_all.copy()
         ub_plus[2 * n_uw] = budget + delta  # budget row index
@@ -334,6 +364,7 @@ def solve_budget_milp(
             integrality=np.zeros(n_vars, dtype=int),
             bounds=Bounds(var_lb, var_ub),
             constraints=LinearConstraint(A, lb_all, ub_plus),
+            options={"time_limit": 1.5},
         )
         if res_lp.success and res_lp_plus.success:
             shadow_price = max(0.0, float(res_lp.fun - res_lp_plus.fun) / delta)
@@ -370,6 +401,10 @@ def solve_budget_milp(
         expected_stockout_cost=round(exp_short, 2),
         unconstrained_expected_cost=round(uncon_tot, 2),
         budget_shadow_price=round(shadow_price, 4),
+        shadow_price_method=shadow_method,
+        unconstrained_budget_needed=round(uncon_budget_needed, 2),
+        baseline_repaired_cost=round(rep_tot, 2),
+        baseline_repaired_spend=round(rep_spend, 2),
         orders_df=df,
         constraints_checked={
             "budget_violation": round(budget_violation, 6),

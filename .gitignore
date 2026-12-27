@@ -49,6 +49,7 @@ models/
 frontend/node_modules/
 frontend/.next/
 frontend/out/
+*.tsbuildinfo
 
 # OS & IDEs
 .DS_Store
