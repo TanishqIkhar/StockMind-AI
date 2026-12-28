@@ -39,6 +39,11 @@ def get_service() -> StockMindService:
     return StockMindService()
 
 
+@app.api_route("/", methods=["GET", "HEAD"])
+def root() -> dict[str, str]:
+    return {"service": "StockMind AI API", "status": "ok"}
+
+
 @app.get("/api/health", response_model=HealthResponse)
 def health() -> dict[str, Any]:
     return get_service().health()

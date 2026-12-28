@@ -17,6 +17,9 @@ from typing import Any
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from stockmind.api.schemas import OptimizeRequest, SimulateRequest
 from stockmind.api.store import RunHistoryStore
@@ -93,8 +96,10 @@ class StockMindService:
         self._sub_path = sub_path
         self._data_ready = True
 
-        # Load only startup-required columns to minimize memory footprint (<512 MB cloud tiers)
-        startup_cols = list(
+        train_end_ts = pd.Timestamp(self.cfg["splits"]["train_end"])
+        test_start = pd.Timestamp(self.cfg["splits"]["test_start"])
+        test_end = pd.Timestamp(self.cfg["splits"]["test_end"])
+        stream_cols = list(
             dict.fromkeys(
                 [
                     "date",
@@ -111,16 +116,80 @@ class StockMindService:
                 ]
             )
         )
-        panel = pd.read_parquet(sub_path, columns=startup_cols)
-        panel["date"] = pd.to_datetime(panel["date"])
-        train_slice = panel[panel["date"] <= pd.Timestamp(self.cfg["splits"]["train_end"])]
-        for col in CATEGORICAL_COLS:
-            if col in train_slice.columns:
-                vals = sorted(train_slice[col].dropna().unique().tolist(), key=lambda x: str(x))
-                self._cat_categories[col] = vals
-        del train_slice
+
+        # Single-pass 65k-row streaming over the 998k-row panel keeps startup peak
+        # RSS comfortably under 512 MiB cloud limits without re-decompressing Parquet.
+        cat_sets: dict[str, set[Any]] = {c: set() for c in CATEGORICAL_COLS}
+        sku_meta: dict[tuple[int, int], tuple[Any, ...]] = {}
+        train_sums: dict[tuple[int, int], float] = {}
+        train_counts: dict[tuple[int, int], int] = {}
+        test_chunks: list[pd.DataFrame] = []
+
+        pf = pq.ParquetFile(sub_path)
+        for batch in pf.iter_batches(batch_size=65_536, columns=stream_cols):
+            bdf = batch.to_pandas()
+            bdf["date"] = pd.to_datetime(bdf["date"])
+            tr_mask = (bdf["date"] <= train_end_ts).to_numpy()
+            te_mask = ((bdf["date"] >= test_start) & (bdf["date"] <= test_end)).to_numpy()
+
+            for col in CATEGORICAL_COLS:
+                if col in bdf.columns and tr_mask.any():
+                    cat_sets[col].update(bdf.loc[tr_mask, col].dropna().unique().tolist())
+
+            pairs_df = bdf[
+                ["store_nbr", "item_nbr", "family", "class", "perishable", "sbc_class", "store_type", "city"]
+            ].drop_duplicates(subset=["store_nbr", "item_nbr"])
+            for row in pairs_df.itertuples(index=False, name=None):
+                key = (int(row[0]), int(row[1]))
+                if key not in sku_meta:
+                    sku_meta[key] = row[2:]
+
+            if tr_mask.any():
+                tr_agg = (
+                    bdf.loc[tr_mask, ["store_nbr", "item_nbr", "unit_sales"]]
+                    .groupby(["store_nbr", "item_nbr"], as_index=False)["unit_sales"]
+                    .agg(["sum", "count"])
+                )
+                for row in tr_agg.itertuples(index=False, name=None):
+                    key = (int(row[0]), int(row[1]))
+                    train_sums[key] = train_sums.get(key, 0.0) + float(row[2])
+                    train_counts[key] = train_counts.get(key, 0) + int(row[3])
+
+            if te_mask.any():
+                test_chunks.append(
+                    bdf.loc[te_mask, ["date", "store_nbr", "item_nbr", "unit_sales"]].copy()
+                )
+            del bdf
+
+        pa.default_memory_pool().release_unused()
+
+        for col, vals in cat_sets.items():
+            if vals:
+                self._cat_categories[col] = sorted(vals, key=lambda x: str(x))
+
+        summary_rows = []
+        for (st, it), meta_vals in sorted(sku_meta.items()):
+            cnt = train_counts.get((st, it), 0)
+            mean_sales = (train_sums[(st, it)] / cnt) if cnt > 0 else np.nan
+            summary_rows.append((train_end_ts, st, it, *meta_vals, mean_sales))
+
+        summary_df = pd.DataFrame(
+            summary_rows,
+            columns=[
+                "date",
+                "store_nbr",
+                "item_nbr",
+                "family",
+                "class",
+                "perishable",
+                "sbc_class",
+                "store_type",
+                "city",
+                "unit_sales",
+            ],
+        )
         self.sku_params = build_sku_parameters(
-            panel,
+            summary_df,
             train_end=self.cfg["splits"]["train_end"],
             seed=self.cfg["project"]["random_seed"],
             annual_holding_rate=self.cfg["simulation"]["annual_holding_rate"],
@@ -131,6 +200,7 @@ class StockMindService:
             initial_cover_days=self.cfg["simulation"]["initial_inventory_days_of_mean_demand"],
             review_period_days=self.cfg["simulation"]["default_review_period_days"],
         )
+        del summary_df, summary_rows, sku_meta, train_sums, train_counts, cat_sets
 
         # Reference weekly spend for UI budget slider defaults
         self.ref_weekly_spend = float(
@@ -141,13 +211,13 @@ class StockMindService:
             )
         )
 
-        # Precompute aligned test demand matrix & release full panel from memory immediately
-        test_start = pd.Timestamp(self.cfg["splits"]["test_start"])
-        test_end = pd.Timestamp(self.cfg["splits"]["test_end"])
-        test_panel = panel[
-            (panel["date"] >= test_start) & (panel["date"] <= test_end)
-        ]
-        del panel
+        # Build test demand matrix from the streamed test chunks (~2.5 MB)
+        test_panel = (
+            pd.concat(test_chunks, ignore_index=True)
+            if test_chunks
+            else pd.DataFrame(columns=["date", "store_nbr", "item_nbr", "unit_sales"])
+        )
+        del test_chunks
         self.test_dates = [pd.Timestamp(d) for d in sorted(test_panel["date"].unique())]
         pair_keys = list(
             zip(self.sku_params["store_nbr"].astype(int), self.sku_params["item_nbr"].astype(int))
@@ -164,24 +234,58 @@ class StockMindService:
         self.test_demand_matrix = np.maximum(piv.to_numpy(dtype=float), 0.0)
         del piv
 
+        pt_cols = [
+            "origin_date",
+            "store_nbr",
+            "item_nbr",
+            "target_cum",
+            "pred_lightgbm_point",
+            "pred_moving_avg_28d",
+            "pred_seasonal_naive",
+            "pred_random_forest",
+        ]
         for attr, fname in (
             ("point_7d", "predictions_point_7d.parquet"),
             ("point_14d", "predictions_point_14d.parquet"),
         ):
             fpath = self.processed_dir / fname
             if fpath.exists():
-                df = pd.read_parquet(fpath, filters=[("split", "=", "test")])
+                df = pd.read_parquet(fpath, columns=pt_cols, filters=[("split", "=", "test")])
                 df["origin_date"] = pd.to_datetime(df["origin_date"])
+                for col in df.select_dtypes(include=["float64"]).columns:
+                    df[col] = df[col].astype("float32")
                 setattr(self, attr, df)
 
+        pr_cols = [
+            "origin_date",
+            "target_end_date",
+            "store_nbr",
+            "item_nbr",
+            "target_cum",
+            "lgbm_q10",
+            "lgbm_q25",
+            "lgbm_q50",
+            "lgbm_q75",
+            "lgbm_q90",
+            "emp_q10",
+            "emp_q25",
+            "emp_q50",
+            "emp_q75",
+            "emp_q90",
+            "cqr_sbc_q10",
+            "cqr_sbc_q90",
+        ]
         for attr, fname in (
             ("prob_7d", "predictions_prob_7d.parquet"),
             ("prob_14d", "predictions_prob_14d.parquet"),
         ):
             fpath = self.processed_dir / fname
             if fpath.exists():
-                df = pd.read_parquet(fpath)
+                df = pd.read_parquet(fpath, columns=pr_cols)
                 df["origin_date"] = pd.to_datetime(df["origin_date"])
+                df["target_end_date"] = pd.to_datetime(df["target_end_date"])
+                for col in df.select_dtypes(include=["float64"]).columns:
+                    df[col] = df[col].astype("float32")
                 setattr(self, attr, df)
 
         if self.point_7d is not None and self.prob_7d is not None:
@@ -210,17 +314,28 @@ class StockMindService:
                 if entry:
                     self.fc_by_date_7d[dt] = entry
 
+        pa.default_memory_pool().release_unused()
         gc.collect()
 
-    @lru_cache(maxsize=16)
+    @lru_cache(maxsize=8)
     def _read_sku_panel(self, store_nbr: int, item_nbr: int) -> pd.DataFrame:
-        """Read daily history for a single (store, item) via Parquet predicate pushdown."""
+        """Stream-read daily history for one (store, item) in small PyArrow batches."""
         if self._sub_path is None:
             return pd.DataFrame()
-        df = pd.read_parquet(
-            self._sub_path,
-            filters=[("store_nbr", "=", int(store_nbr)), ("item_nbr", "=", int(item_nbr))],
-        )
+        pf = pq.ParquetFile(self._sub_path)
+        parts = []
+        s_val = int(store_nbr)
+        i_val = int(item_nbr)
+        for batch in pf.iter_batches(batch_size=65_536):
+            mask = pc.and_(
+                pc.equal(batch.column("store_nbr"), s_val),
+                pc.equal(batch.column("item_nbr"), i_val),
+            )
+            filtered = batch.filter(mask)
+            if filtered.num_rows > 0:
+                parts.append(filtered)
+        df = pa.Table.from_batches(parts).to_pandas() if parts else pd.DataFrame()
+        pa.default_memory_pool().release_unused()
         if not df.empty:
             df["date"] = pd.to_datetime(df["date"])
         return df
@@ -572,11 +687,10 @@ class StockMindService:
                 pt_cols = ["origin_date", "pred_lightgbm_point", "pred_moving_avg_28d"]
                 if "pred_seasonal_naive" in pt.columns:
                     pt_cols.append("pred_seasonal_naive")
-                sub_pt = pt[
-                    (pt["store_nbr"] == store_nbr)
-                    & (pt["item_nbr"] == item_nbr)
-                    & (pt["split"] == "test")
-                ][pt_cols].copy()
+                pt_mask = (pt["store_nbr"] == store_nbr) & (pt["item_nbr"] == item_nbr)
+                if "split" in pt.columns:
+                    pt_mask = pt_mask & (pt["split"] == "test")
+                sub_pt = pt[pt_mask][pt_cols].copy()
                 # Avoid _x/_y collision when prob parquet already carries pred_lightgbm_point
                 drop_cols = [c for c in ("pred_lightgbm_point", "pred_moving_avg_28d", "pred_seasonal_naive") if c in sub.columns]
                 if drop_cols:
@@ -800,6 +914,7 @@ class StockMindService:
         for row in policy_cmp:
             row["is_best"] = bool(float(row["expected_cost"]) <= best_cost + 1e-6)
 
+        gc.collect()
         return {
             "run_id": run_id,
             "provenance": {
@@ -876,6 +991,7 @@ class StockMindService:
             params=req.model_dump(),
             summary=metrics_list,
         )
+        gc.collect()
         return {
             "run_id": run_id,
             "provenance": {
@@ -906,7 +1022,7 @@ class StockMindService:
             rows: list[dict[str, Any]] = []
             if pt_df is None:
                 return rows
-            t_df = pt_df[pt_df["split"] == "test"].copy()
+            t_df = (pt_df[pt_df["split"] == "test"] if "split" in pt_df.columns else pt_df).copy()
             t_df["month"] = t_df["origin_date"].dt.to_period("M").astype(str)
             for month, g in t_df.groupby("month", sort=True):
                 y = g["target_cum"].to_numpy(dtype=float)
