@@ -1,5 +1,6 @@
 """Configuration and data provenance helpers for StockMind AI."""
 
+import os
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,25 @@ class DataProvenance(str, Enum):
     SIMULATED = "SIMULATED"    # Synthetic inventory/cost/delay parameters
 
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "default.yaml"
+def resolve_project_root(anchor_file: str | Path | None = None, parents_up: int = 2) -> Path:
+    """Resolve repository root cleanly for both editable and site-packages installs."""
+    env_root = os.getenv("STOCKMIND_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).resolve()
+
+    if anchor_file is not None:
+        candidate = Path(anchor_file).resolve().parents[parents_up]
+        if (candidate / "configs" / "default.yaml").exists():
+            return candidate
+
+    pkg_candidate = Path(__file__).resolve().parents[2]
+    if (pkg_candidate / "configs" / "default.yaml").exists():
+        return pkg_candidate
+
+    return Path.cwd().resolve()
+
+
+DEFAULT_CONFIG_PATH = resolve_project_root(__file__, parents_up=2) / "configs" / "default.yaml"
 
 
 def load_config(path: Path | str | None = None) -> dict[str, Any]:

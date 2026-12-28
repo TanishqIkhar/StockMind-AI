@@ -20,7 +20,7 @@ import pandas as pd
 
 from stockmind.api.schemas import OptimizeRequest, SimulateRequest
 from stockmind.api.store import RunHistoryStore
-from stockmind.config import DataProvenance, load_config
+from stockmind.config import DataProvenance, load_config, resolve_project_root
 from stockmind.features.engineering import (
     CATEGORICAL_COLS,
     build_cumulative_dataset,
@@ -58,7 +58,7 @@ class StockMindService:
     """In-memory cached analytical engine serving StockMind AI."""
 
     def __init__(self, project_root: Path | str | None = None) -> None:
-        self.root = Path(project_root) if project_root else Path(__file__).resolve().parents[3]
+        self.root = Path(project_root) if project_root else resolve_project_root(__file__, parents_up=3)
         self.cfg = load_config(self.root / "configs" / "default.yaml")
         self.processed_dir = self.root / self.cfg["data"]["processed_dir"]
         self.models_dir = self.root / "models"

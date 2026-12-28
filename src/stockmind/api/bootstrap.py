@@ -13,9 +13,11 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from stockmind.config import resolve_project_root
+
 
 def ensure_artifacts(project_root: Path | None = None) -> bool:
-    root = project_root or Path(__file__).resolve().parents[3]
+    root = project_root or resolve_project_root(__file__, parents_up=3)
     ready_marker = root / "data" / "processed" / "favorita_subset.parquet"
     model_marker = root / "models" / "lgbm_point_7d.txt"
     if ready_marker.exists() and model_marker.exists():
