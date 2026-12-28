@@ -1,5 +1,7 @@
 # StockMind AI
 
+[![StockMind AI CI](https://github.com/TanishqIkhar/StockMind-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/TanishqIkhar/StockMind-AI/actions/workflows/ci.yml)
+
 **Probabilistic Demand Forecasting & Budget-Constrained Inventory Optimization**
 
 > *Academic Title:* A Decision-Oriented Framework for Retail Inventory Optimization Using Probabilistic Machine Learning Forecasts Under Budget and Operational Constraints
@@ -99,7 +101,13 @@ npm run start
 ```powershell
 docker compose up --build
 ```
-*(Requires `data/processed/` and `models/` generated locally first.)*
+*(Requires `data/processed/` and `models/` generated locally or fetched via `ARTIFACTS_URL`.)*
+
+### 4. Cloud Deployment (Vercel Frontend + Render/Docker Backend)
+
+1. Upload `stockmind-artifacts-v1.zip` (containing `data/processed/` and `models/`) to a **GitHub Release** on your repo.
+2. Deploy the FastAPI backend via [render.yaml](render.yaml) or [Dockerfile.backend](Dockerfile.backend) (set `ARTIFACTS_URL` to the Release zip asset URL and `CORS_ORIGINS` to your Vercel URL).
+3. Import the repo in **Vercel** (`Root Directory: frontend`) and set `INTERNAL_API_URL` to your backend HTTPS URL.
 
 ---
 

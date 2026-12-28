@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: stockmind-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile.backend
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: ARTIFACTS_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false

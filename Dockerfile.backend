@@ -8,7 +8,6 @@ COPY configs ./configs
 
 RUN pip install --no-cache-dir ".[api]"
 
-# Processed data & trained models are mounted as volumes at runtime
 EXPOSE 8000
 
-CMD ["uvicorn", "stockmind.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "python -m stockmind.api.bootstrap && exec uvicorn stockmind.api.main:app --host 0.0.0.0 --port ${PORT:-8000}"]

@@ -7,8 +7,10 @@ daily policy simulations on POST /api/simulate.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -62,7 +64,8 @@ class StockMindService:
         self.models_dir = self.root / "models"
         self.store = RunHistoryStore(self.processed_dir / "stockmind.db")
 
-        self.panel: pd.DataFrame | None = None
+        self._sub_path: Path | None = None
+        self._data_ready: bool = False
         self.sku_params: pd.DataFrame | None = None
         self.point_7d: pd.DataFrame | None = None
         self.point_14d: pd.DataFrame | None = None
@@ -87,16 +90,37 @@ class StockMindService:
         sub_path = self.root / self.cfg["data"]["subset_path"]
         if not sub_path.exists():
             return
+        self._sub_path = sub_path
+        self._data_ready = True
 
-        self.panel = pd.read_parquet(sub_path)
-        self.panel["date"] = pd.to_datetime(self.panel["date"])
-        train_slice = self.panel[self.panel["date"] <= pd.Timestamp(self.cfg["splits"]["train_end"])]
+        # Load only startup-required columns to minimize memory footprint (<512 MB cloud tiers)
+        startup_cols = list(
+            dict.fromkeys(
+                [
+                    "date",
+                    "store_nbr",
+                    "item_nbr",
+                    "family",
+                    "class",
+                    "perishable",
+                    "sbc_class",
+                    "store_type",
+                    "city",
+                    "unit_sales",
+                    *CATEGORICAL_COLS,
+                ]
+            )
+        )
+        panel = pd.read_parquet(sub_path, columns=startup_cols)
+        panel["date"] = pd.to_datetime(panel["date"])
+        train_slice = panel[panel["date"] <= pd.Timestamp(self.cfg["splits"]["train_end"])]
         for col in CATEGORICAL_COLS:
             if col in train_slice.columns:
                 vals = sorted(train_slice[col].dropna().unique().tolist(), key=lambda x: str(x))
                 self._cat_categories[col] = vals
+        del train_slice
         self.sku_params = build_sku_parameters(
-            self.panel,
+            panel,
             train_end=self.cfg["splits"]["train_end"],
             seed=self.cfg["project"]["random_seed"],
             annual_holding_rate=self.cfg["simulation"]["annual_holding_rate"],
@@ -117,24 +141,13 @@ class StockMindService:
             )
         )
 
-        for attr, fname in (
-            ("point_7d", "predictions_point_7d.parquet"),
-            ("point_14d", "predictions_point_14d.parquet"),
-            ("prob_7d", "predictions_prob_7d.parquet"),
-            ("prob_14d", "predictions_prob_14d.parquet"),
-        ):
-            fpath = self.processed_dir / fname
-            if fpath.exists():
-                df = pd.read_parquet(fpath)
-                df["origin_date"] = pd.to_datetime(df["origin_date"])
-                setattr(self, attr, df)
-
-        # Precompute aligned test demand matrix & weekly forecast dictionary for instant sims
+        # Precompute aligned test demand matrix & release full panel from memory immediately
         test_start = pd.Timestamp(self.cfg["splits"]["test_start"])
         test_end = pd.Timestamp(self.cfg["splits"]["test_end"])
-        test_panel = self.panel[
-            (self.panel["date"] >= test_start) & (self.panel["date"] <= test_end)
+        test_panel = panel[
+            (panel["date"] >= test_start) & (panel["date"] <= test_end)
         ]
+        del panel
         self.test_dates = [pd.Timestamp(d) for d in sorted(test_panel["date"].unique())]
         pair_keys = list(
             zip(self.sku_params["store_nbr"].astype(int), self.sku_params["item_nbr"].astype(int))
@@ -147,10 +160,32 @@ class StockMindService:
             aggfunc="sum",
             fill_value=0.0,
         ).reindex(index=self.test_dates, columns=idx_tuples, fill_value=0.0)
+        del test_panel
         self.test_demand_matrix = np.maximum(piv.to_numpy(dtype=float), 0.0)
+        del piv
+
+        for attr, fname in (
+            ("point_7d", "predictions_point_7d.parquet"),
+            ("point_14d", "predictions_point_14d.parquet"),
+        ):
+            fpath = self.processed_dir / fname
+            if fpath.exists():
+                df = pd.read_parquet(fpath, filters=[("split", "=", "test")])
+                df["origin_date"] = pd.to_datetime(df["origin_date"])
+                setattr(self, attr, df)
+
+        for attr, fname in (
+            ("prob_7d", "predictions_prob_7d.parquet"),
+            ("prob_14d", "predictions_prob_14d.parquet"),
+        ):
+            fpath = self.processed_dir / fname
+            if fpath.exists():
+                df = pd.read_parquet(fpath)
+                df["origin_date"] = pd.to_datetime(df["origin_date"])
+                setattr(self, attr, df)
 
         if self.point_7d is not None and self.prob_7d is not None:
-            pt_test = self.point_7d[self.point_7d["split"] == "test"]
+            pt_test = self.point_7d
             pt_groups = {d: g for d, g in pt_test.groupby("origin_date")}
             pr_groups = {d: g for d, g in self.prob_7d.groupby("origin_date")}
             lgbm_q_cols = ["lgbm_q10", "lgbm_q25", "lgbm_q50", "lgbm_q75", "lgbm_q90"]
@@ -175,11 +210,26 @@ class StockMindService:
                 if entry:
                     self.fc_by_date_7d[dt] = entry
 
+        gc.collect()
+
+    @lru_cache(maxsize=16)
+    def _read_sku_panel(self, store_nbr: int, item_nbr: int) -> pd.DataFrame:
+        """Read daily history for a single (store, item) via Parquet predicate pushdown."""
+        if self._sub_path is None:
+            return pd.DataFrame()
+        df = pd.read_parquet(
+            self._sub_path,
+            filters=[("store_nbr", "=", int(store_nbr)), ("item_nbr", "=", int(item_nbr))],
+        )
+        if not df.empty:
+            df["date"] = pd.to_datetime(df["date"])
+        return df
+
     def health(self) -> dict[str, Any]:
         return {
             "status": "ok",
             "version": "0.2.0",
-            "data_ready": self.panel is not None,
+            "data_ready": self._data_ready,
             "models_ready": self.prob_7d is not None and self.point_7d is not None,
             "experiments_ready": (self.processed_dir / "backtest_results.json").exists(),
             "sku_count": int(len(self.sku_params)) if self.sku_params is not None else 0,
@@ -221,7 +271,7 @@ class StockMindService:
         use_empirical_quantiles: bool = False,
         use_cqr_calibrated_tails: bool = False,
     ) -> tuple[str, pd.DataFrame, np.ndarray, str]:
-        if self.sku_params is None or self.panel is None:
+        if self.sku_params is None or not self._data_ready:
             raise RuntimeError("Dataset artifacts not loaded")
 
         pr = self.prob_7d if horizon_days == 7 else self.prob_14d
@@ -424,11 +474,9 @@ class StockMindService:
         Explains ONLY forecast model inputs — never optimizer allocation logic.
         """
         booster = self._get_booster(horizon_days)
-        if booster is None or self.panel is None:
+        if booster is None or not self._data_ready:
             return None
-        sku_panel = self.panel[
-            (self.panel["store_nbr"] == store_nbr) & (self.panel["item_nbr"] == item_nbr)
-        ].copy()
+        sku_panel = self._read_sku_panel(store_nbr, item_nbr).copy()
         if len(sku_panel) < 60:
             return None
         try:
@@ -502,12 +550,10 @@ class StockMindService:
         horizon_days: int = 7,
         tail_days: int = 120,
     ) -> dict[str, Any]:
-        if self.panel is None:
+        if not self._data_ready:
             raise RuntimeError("Dataset not loaded")
 
-        hist = self.panel[
-            (self.panel["store_nbr"] == store_nbr) & (self.panel["item_nbr"] == item_nbr)
-        ].sort_values("date")
+        hist = self._read_sku_panel(store_nbr, item_nbr).sort_values("date")
         if hist.empty:
             raise KeyError(f"SKU (store={store_nbr}, item={item_nbr}) not found")
 

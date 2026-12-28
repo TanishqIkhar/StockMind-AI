@@ -141,3 +141,21 @@ def test_api_methodology_and_cors():
     assert r_ok.headers.get("access-control-allow-origin") == "http://localhost:3000"
     r_bad = client.get("/api/health", headers={"Origin": "https://evil.example"})
     assert r_bad.headers.get("access-control-allow-origin") is None
+
+
+def test_bootstrap_extracts_artifacts_zip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import zipfile
+
+    from stockmind.api.bootstrap import ensure_artifacts
+
+    zip_path = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("data/processed/favorita_subset.parquet", b"parquet-stub")
+        zf.writestr("models/lgbm_point_7d.txt", b"model-stub")
+
+    target_root = tmp_path / "app"
+    target_root.mkdir()
+    monkeypatch.setenv("ARTIFACTS_URL", zip_path.resolve().as_uri())
+    assert ensure_artifacts(project_root=target_root) is True
+    assert (target_root / "data" / "processed" / "favorita_subset.parquet").exists()
+    assert (target_root / "models" / "lgbm_point_7d.txt").exists()
