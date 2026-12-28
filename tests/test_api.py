@@ -1,12 +1,35 @@
 """FastAPI integration tests against real processed StockMind AI artifacts."""
 
+from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
 
 from stockmind.api.main import app
 
 client = TestClient(app)
 
+_ROOT = Path(__file__).resolve().parents[1]
+_HAS_ARTIFACTS = (
+    (_ROOT / "data" / "processed" / "favorita_subset.parquet").exists()
+    and (_ROOT / "models" / "lgbm_point_7d.txt").exists()
+)
+_SKIP_NO_ARTIFACTS = pytest.mark.skipif(
+    not _HAS_ARTIFACTS,
+    reason="Requires locally generated Favorita data/processed and models artifacts",
+)
 
+
+def test_health_endpoint_always_ok() -> None:
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert isinstance(body["data_ready"], bool)
+    assert isinstance(body["models_ready"], bool)
+
+
+@_SKIP_NO_ARTIFACTS
 def test_health_and_overview() -> None:
     r = client.get("/api/health")
     assert r.status_code == 200
@@ -22,6 +45,7 @@ def test_health_and_overview() -> None:
     assert data["provenance"]["inventory_and_costs"] == "SIMULATED"
 
 
+@_SKIP_NO_ARTIFACTS
 def test_forecast_and_risk_endpoints() -> None:
     skus = client.get("/api/skus").json()["items"]
     assert len(skus) > 0
@@ -39,6 +63,7 @@ def test_forecast_and_risk_endpoints() -> None:
     assert risk.json()["summary"]["total_skus"] > 0
 
 
+@_SKIP_NO_ARTIFACTS
 def test_live_optimize_respects_budget_constraint() -> None:
     stores = client.get("/api/stores").json()["stores"]
     store_id = stores[0]["store_nbr"]
@@ -64,6 +89,7 @@ def test_live_optimize_respects_budget_constraint() -> None:
     assert len(hist.json()["runs"]) >= 1
 
 
+@_SKIP_NO_ARTIFACTS
 def test_monitoring_endpoint() -> None:
     r = client.get("/api/monitoring")
     assert r.status_code == 200

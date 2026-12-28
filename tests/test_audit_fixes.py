@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from stockmind.api.main import app
 from stockmind.optimization.milp import solve_budget_milp
+
+_ROOT = Path(__file__).resolve().parents[1]
+_HAS_ARTIFACTS = (
+    (_ROOT / "data" / "processed" / "favorita_subset.parquet").exists()
+    and (_ROOT / "models" / "lgbm_point_7d.txt").exists()
+)
+_SKIP_NO_ARTIFACTS = pytest.mark.skipif(
+    not _HAS_ARTIFACTS,
+    reason="Requires locally generated Favorita data/processed and models artifacts",
+)
 
 
 def test_storage_capacity_infeasibility_is_explicit():
@@ -54,6 +67,7 @@ def test_lp_relaxation_shadow_price_computed_when_binding():
     assert res.baseline_repaired_cost >= res.expected_total_cost - 1e-6
 
 
+@_SKIP_NO_ARTIFACTS
 def test_api_store_filter_keeps_identical_sku_inventory():
     client = TestClient(app)
     r_all = client.get("/api/risk?horizon_days=7")
@@ -72,6 +86,7 @@ def test_api_store_filter_keeps_identical_sku_inventory():
     assert match[0]["on_order"] == sample["on_order"]
 
 
+@_SKIP_NO_ARTIFACTS
 def test_api_forecast_has_shap_and_no_nan():
     client = TestClient(app)
     skus = client.get("/api/skus").json()["items"]
@@ -87,6 +102,7 @@ def test_api_forecast_has_shap_and_no_nan():
     assert "TreeSHAP" in payload["shap_drivers"]["method"]
 
 
+@_SKIP_NO_ARTIFACTS
 def test_api_optimize_exposes_honest_shadow_price_and_allocations():
     client = TestClient(app)
     res = client.post(
