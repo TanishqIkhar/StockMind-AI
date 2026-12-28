@@ -37,6 +37,7 @@ class OptimizeRequest(BaseModel):
     storage_capacity: float | None = Field(default=None, gt=0)
     use_empirical_quantiles: bool = False
     use_cqr_calibrated_tails: bool = False
+    persist: bool = True
     notes: str = Field(default="", max_length=200)
 
 

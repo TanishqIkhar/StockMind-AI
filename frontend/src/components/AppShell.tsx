@@ -33,7 +33,7 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
   const renderGroup = (label: string, items: typeof OPERATIONS_NAV) => (
     <div>
-      <p className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">
+      <p className="mb-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-[0.07em] text-[var(--text-muted)]">
         {label}
       </p>
       <div className="flex flex-col gap-0.5">
@@ -45,7 +45,7 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
               href={href}
               onClick={onNavigate}
               aria-current={active ? "page" : undefined}
-              className={`flex min-h-[36px] items-center gap-2.5 rounded-md px-2.5 py-2 text-[13px] font-medium transition-colors ${
+              className={`flex min-h-[36px] items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors ${
                 active
                   ? "bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -80,9 +80,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   const brand = (
-    <Link href="/" className="flex items-center gap-2.5 rounded-md px-1.5 py-1">
+    <Link href="/" className="flex items-center gap-2.5 rounded-md px-1 py-1">
       <div
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--accent-primary)] font-mono text-[11px] font-semibold tracking-tight text-white"
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--accent-primary)] font-mono text-[11px] font-bold tracking-tight text-white"
         aria-hidden="true"
       >
         SM
@@ -98,13 +98,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const footer = (
     <div className="mt-6 border-t border-[var(--border-hairline)] pt-4">
-      <div className="mb-2.5 flex items-center gap-2 px-1 text-[11px] text-[var(--text-secondary)]">
+      <div className="mb-2 flex items-center gap-2 px-1 text-[11px] text-[var(--text-secondary)]">
         <span
           className={`h-2 w-2 rounded-full ${
             apiOk === true
-              ? "bg-[#166534]"
+              ? "bg-[#0f6b54]"
               : apiOk === false
-              ? "bg-[#9b1c1c]"
+              ? "bg-[#dc2626]"
               : "bg-[var(--border-strong)]"
           }`}
           aria-hidden="true"
@@ -118,7 +118,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </span>
       </div>
       <p className="px-1 text-[11px] leading-relaxed text-[var(--text-muted)]">
-        Historical sales from Corporación Favorita (real). Costs, budgets, stock & lead times are{" "}
+        Sales history from Corporación Favorita (real). Costs, budgets, stock & lead times are{" "}
         <strong className="font-medium text-[var(--high-fg)]">simulated</strong>.
       </p>
     </div>
@@ -127,7 +127,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex min-h-screen flex-col lg:flex-row">
       {/* Desktop persistent left rail */}
-      <aside className="sticky top-0 hidden h-screen w-[236px] shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-5 lg:flex">
+      <aside className="sticky top-0 hidden h-screen w-[228px] shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-5 lg:flex">
         <div className="mb-7">{brand}</div>
         <NavLinks />
         {footer}
@@ -141,7 +141,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           onClick={() => setMobileOpen(true)}
           aria-label="Open navigation menu"
           aria-expanded={mobileOpen}
-          className="flex h-9 w-9 items-center justify-center rounded-md border border-[var(--border-strong)] text-[var(--text-primary)]"
+          className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-strong)] text-[var(--text-primary)]"
         >
           <Menu className="h-4 w-4" />
         </button>
@@ -153,7 +153,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <button
             type="button"
             aria-label="Close navigation menu"
-            className="absolute inset-0 bg-[#161b22]/30"
+            className="absolute inset-0 bg-slate-900/25"
             onClick={() => setMobileOpen(false)}
           />
           <aside className="relative z-10 flex h-full w-64 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-5 shadow-xl">
@@ -174,9 +174,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       ) : null}
 
-      <main className="min-w-0 flex-1 overflow-x-hidden px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
-        <div className="mx-auto max-w-[1380px]">{children}</div>
-      </main>
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Clean global top context bar matching reference aesthetic */}
+        <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5 sm:px-6 lg:px-8">
+          <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 text-[12px]">
+            <p className="text-[var(--text-muted)]">
+              Probabilistic demand forecasting · budget-constrained replenishment
+            </p>
+            <div className="flex items-center gap-2">
+              <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-0.5 font-mono text-[11px] font-medium text-[var(--text-secondary)]">
+                Decision date · 2017-08-08
+              </span>
+              <span className="rounded-full border border-[var(--high-bd)] bg-[var(--high-bg)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--high-fg)]">
+                Simulated ops
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <main className="min-w-0 flex-1 overflow-x-hidden px-4 py-6 sm:px-6 lg:px-8 lg:py-7">
+          <div className="mx-auto max-w-[1320px]">{children}</div>
+        </main>
+      </div>
     </div>
   );
 }

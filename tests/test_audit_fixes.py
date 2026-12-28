@@ -100,6 +100,8 @@ def test_api_optimize_exposes_honest_shadow_price_and_allocations():
     assert "lp_relaxation_finite_diff_approx" in data["shadow_price_method"]
     assert data["quantile_source"] == "lgbm_quantile_raw"
     assert len(data["allocation_by_family"]) > 0
+    assert len(data["policy_comparison"]) == 4
+    assert any(p["is_best"] for p in data["policy_comparison"])
     assert data["unconstrained_budget_needed"] > data["budget"]
 
     # Slack budget should yield ~0 shadow price sensitivity

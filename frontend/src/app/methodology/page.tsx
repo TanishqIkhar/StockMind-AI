@@ -65,9 +65,9 @@ export default function MethodologyPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Methodology, Provenance & Limitations"
+        eyebrow="Transparency & Literature"
+        title="Methodology, provenance & limitations"
         subtitle={data.academic_title}
-        badges={["OBSERVED", "ESTIMATED", "USER_INPUT", "SIMULATED"]}
       />
 
       <section className="surface p-5">

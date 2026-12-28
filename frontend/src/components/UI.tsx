@@ -7,34 +7,30 @@ export type ProvenanceTier = "OBSERVED" | "ESTIMATED" | "USER_INPUT" | "SIMULATE
 
 const PROV_META: Record<
   ProvenanceTier,
-  { fg: string; bg: string; bd: string; symbol: string; text: string }
+  { fg: string; bg: string; bd: string; text: string }
 > = {
   OBSERVED: {
     fg: "var(--low-fg)",
     bg: "var(--low-bg)",
     bd: "var(--low-bd)",
-    symbol: "●",
     text: "Observed",
   },
   ESTIMATED: {
     fg: "var(--medium-fg)",
     bg: "var(--medium-bg)",
     bd: "var(--medium-bd)",
-    symbol: "◐",
     text: "Estimated",
   },
   USER_INPUT: {
     fg: "var(--input-fg)",
     bg: "var(--input-bg)",
     bd: "var(--input-bd)",
-    symbol: "◇",
     text: "User Input",
   },
   SIMULATED: {
     fg: "var(--high-fg)",
     bg: "var(--high-bg)",
     bd: "var(--high-bd)",
-    symbol: "◆",
     text: "Simulated",
   },
 };
@@ -49,12 +45,9 @@ export function ProvenanceTag({
   const m = PROV_META[tier] || PROV_META.SIMULATED;
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-medium tracking-wide uppercase"
+      className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
       style={{ color: m.fg, backgroundColor: m.bg, borderColor: m.bd }}
     >
-      <span aria-hidden="true" className="text-[9px] leading-none">
-        {m.symbol}
-      </span>
       {label || m.text}
     </span>
   );
@@ -62,61 +55,63 @@ export function ProvenanceTag({
 
 const URGENCY_META: Record<
   string,
-  { fg: string; bg: string; bd: string; symbol: string }
+  { fg: string; bg: string; bd: string; label: string }
 > = {
-  Critical: { fg: "var(--critical-fg)", bg: "var(--critical-bg)", bd: "var(--critical-bd)", symbol: "▲" },
-  High: { fg: "var(--high-fg)", bg: "var(--high-bg)", bd: "var(--high-bd)", symbol: "◆" },
-  Medium: { fg: "var(--medium-fg)", bg: "var(--medium-bg)", bd: "var(--medium-bd)", symbol: "●" },
-  Low: { fg: "var(--low-fg)", bg: "var(--low-bg)", bd: "var(--low-bd)", symbol: "✓" },
+  Critical: { fg: "var(--critical-fg)", bg: "var(--critical-bg)", bd: "var(--critical-bd)", label: "critical" },
+  High: { fg: "var(--high-fg)", bg: "var(--high-bg)", bd: "var(--high-bd)", label: "high" },
+  Medium: { fg: "var(--medium-fg)", bg: "var(--medium-bg)", bd: "var(--medium-bd)", label: "medium" },
+  Low: { fg: "var(--low-fg)", bg: "var(--low-bg)", bd: "var(--low-bd)", label: "low" },
 };
 
 export function UrgencyBadge({ tier }: { tier: string }) {
   const m = URGENCY_META[tier] || URGENCY_META.Medium;
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-medium"
+      className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-medium lowercase"
       style={{ color: m.fg, backgroundColor: m.bg, borderColor: m.bd }}
     >
-      <span aria-hidden="true" className="text-[9px] leading-none">
-        {m.symbol}
-      </span>
-      {tier}
+      {m.label}
     </span>
   );
 }
 
 export function PageHeader({
+  eyebrow,
   title,
   subtitle,
   badges,
   actions,
 }: {
+  eyebrow?: string;
   title: string;
   subtitle: string;
   badges?: ProvenanceTier[];
   actions?: React.ReactNode;
 }) {
   return (
-    <header className="mb-6 border-b border-[var(--border-hairline)] pb-4">
+    <header className="mb-6 border-b border-[var(--border-hairline)] pb-5">
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0 max-w-3xl">
+        <div className="min-w-0 max-w-2xl">
+          {eyebrow ? (
+            <p className="mb-1 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--accent-primary)]">
+              {eyebrow}
+            </p>
+          ) : null}
           <h1 className="text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[var(--text-primary)]">
             {title}
           </h1>
-          <p className="mt-1 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+          <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
             {subtitle}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {badges && badges.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {badges.map((b) => (
-                <ProvenanceTag key={b} tier={b} />
-              ))}
-            </div>
-          ) : null}
-          {actions}
-        </div>
+        {(badges && badges.length > 0) || actions ? (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {badges?.map((b) => (
+              <ProvenanceTag key={b} tier={b} />
+            ))}
+            {actions}
+          </div>
+        ) : null}
       </div>
     </header>
   );
@@ -127,7 +122,7 @@ export interface MetricItem {
   value: string;
   detail?: string;
   provenance?: ProvenanceTier;
-  tone?: "default" | "critical" | "teal" | "muted";
+  tone?: "default" | "critical" | "teal" | "amber";
 }
 
 export function MetricStrip({ items }: { items: MetricItem[] }) {
@@ -139,36 +134,27 @@ export function MetricStrip({ items }: { items: MetricItem[] }) {
       : "sm:grid-cols-2 lg:grid-cols-5";
 
   return (
-    <section
-      aria-label="Key metrics"
-      className={`surface grid grid-cols-1 divide-y divide-[var(--border-hairline)] ${colsClass} sm:divide-y-0`}
-    >
-      {items.map((item, idx) => {
+    <section aria-label="Key metrics" className={`grid grid-cols-1 gap-4 ${colsClass}`}>
+      {items.map((item) => {
         const valueColor =
           item.tone === "critical"
             ? "text-[var(--critical-fg)]"
             : item.tone === "teal"
             ? "text-[var(--accent-primary)]"
+            : item.tone === "amber"
+            ? "text-[#d97706]"
             : "text-[var(--text-primary)]";
         return (
-          <div
-            key={item.label}
-            className={`flex flex-col justify-between p-4 sm:p-5 ${
-              idx > 0 ? "sm:border-l sm:border-[var(--border-hairline)]" : ""
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <p className="text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-muted)]">
-                {item.label}
-              </p>
-              {item.provenance ? <ProvenanceTag tier={item.provenance} /> : null}
-            </div>
+          <div key={item.label} className="surface flex flex-col justify-between p-5">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">
+              {item.label}
+            </p>
             <p
               className={`tabular-nums mt-2.5 text-[28px] font-semibold leading-none tracking-[-0.03em] ${valueColor}`}
             >
               {item.value}
             </p>
-            <p className="mt-2 min-h-[16px] text-[12px] text-[var(--text-secondary)]">
+            <p className="mt-2.5 text-[12px] text-[var(--text-muted)]">
               {item.detail || "\u00a0"}
             </p>
           </div>
@@ -181,7 +167,6 @@ export function MetricStrip({ items }: { items: MetricItem[] }) {
 export function ChartCard({
   title,
   subtitle,
-  provenance,
   rightSlot,
   children,
   className = "",
@@ -194,80 +179,20 @@ export function ChartCard({
   className?: string;
 }) {
   return (
-    <section className={`surface p-5 ${className}`}>
+    <section className={`surface p-5 sm:p-6 ${className}`}>
       <div className="mb-4 flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+          <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
             {title}
           </h2>
           {subtitle ? (
-            <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">{subtitle}</p>
+            <p className="mt-0.5 text-[12.5px] text-[var(--text-muted)]">{subtitle}</p>
           ) : null}
         </div>
-        <div className="flex shrink-0 items-center gap-2 pt-0.5">
-          {rightSlot}
-          {provenance ? <ProvenanceTag tier={provenance} /> : null}
-        </div>
+        {rightSlot ? <div className="shrink-0 pt-0.5 text-[12px] text-[var(--text-muted)]">{rightSlot}</div> : null}
       </div>
       {children}
     </section>
-  );
-}
-
-export function BudgetMeter({
-  spent,
-  budget,
-  unconstrained,
-}: {
-  spent: number;
-  budget: number;
-  unconstrained?: number;
-}) {
-  const pct = budget > 0 ? Math.min(100, (spent / budget) * 100) : 0;
-  const covOfUncon =
-    unconstrained && unconstrained > 0 ? Math.min(100, (budget / unconstrained) * 100) : null;
-  return (
-    <div className="surface p-4">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 text-[12px]">
-        <span className="font-medium text-[var(--text-primary)]">
-          Open-to-Buy Budget Utilization
-        </span>
-        <span className="tabular-nums font-mono text-[var(--text-secondary)]">
-          {spent.toLocaleString("en-US", { maximumFractionDigits: 0 })} /{" "}
-          {budget.toLocaleString("en-US", { maximumFractionDigits: 0 })} ({pct.toFixed(1)}%)
-        </span>
-      </div>
-      <div
-        className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]"
-        role="progressbar"
-        aria-valuenow={Math.round(pct)}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-label="Procurement budget utilization"
-      >
-        <div
-          className="h-full rounded-full transition-all duration-300"
-          style={{
-            width: `${pct}%`,
-            backgroundColor: pct > 99.5 ? "var(--accent-primary)" : "#2c6e8f",
-          }}
-        />
-      </div>
-      <div className="mt-2 flex flex-wrap justify-between gap-2 text-[11px] text-[var(--text-muted)]">
-        <span className="tabular-nums">
-          Remaining slack: {Math.max(0, budget - spent).toLocaleString("en-US", { maximumFractionDigits: 0 })}
-        </span>
-        {unconstrained && covOfUncon !== null ? (
-          <span className="tabular-nums">
-            Unconstrained demand needs{" "}
-            <strong className="font-medium text-[var(--text-primary)]">
-              {unconstrained.toLocaleString("en-US", { maximumFractionDigits: 0 })}
-            </strong>{" "}
-            ({covOfUncon.toFixed(0)}% funded)
-          </span>
-        ) : null}
-      </div>
-    </div>
   );
 }
 
@@ -299,7 +224,7 @@ export function Drawer({
       <button
         type="button"
         aria-label="Close panel"
-        className="absolute inset-0 bg-[#161b22]/30 backdrop-blur-[1px]"
+        className="absolute inset-0 bg-slate-900/25 backdrop-blur-[1px]"
         onClick={onClose}
       />
       <div className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-xl">
@@ -314,7 +239,7 @@ export function Drawer({
             type="button"
             onClick={onClose}
             aria-label="Close drawer"
-            className="flex h-8 w-8 items-center justify-center rounded border border-transparent text-[var(--text-secondary)] hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)]"
+            className="flex h-8 w-8 items-center justify-center rounded-md border border-transparent text-[var(--text-secondary)] hover:border-[var(--border-hairline)] hover:bg-[var(--bg-hover)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -347,7 +272,7 @@ export function ErrorState({
   return (
     <div
       role="alert"
-      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--critical-bd)] bg-[var(--critical-bg)] px-4 py-3 text-[13px] text-[var(--critical-fg)]"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--critical-bd)] bg-[var(--critical-bg)] px-4 py-3 text-[13px] text-[var(--critical-fg)]"
     >
       <div>
         <strong className="font-semibold">Unable to load data:</strong> {message}

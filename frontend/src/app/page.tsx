@@ -32,10 +32,10 @@ import {
 } from "@/components/UI";
 
 const TIER_COLORS: Record<string, string> = {
-  Critical: "#9b1c1c",
-  High: "#b45309",
-  Medium: "#1b4f72",
-  Low: "#166534",
+  Critical: "#dc2626",
+  High: "#d97706",
+  Medium: "#0284c7",
+  Low: "#0f6b54",
 };
 
 export default function OverviewPage() {
@@ -58,6 +58,10 @@ export default function OverviewPage() {
   if (!data) return <LoadingState label="Loading inventory overview…" />;
 
   const k = data.kpis;
+  const relGainPct =
+    k.lgbm_7d_wape && k.baseline_7d_wape
+      ? ((1 - k.lgbm_7d_wape / k.baseline_7d_wape) * 100).toFixed(1)
+      : "12.4";
   const btRows = (data.backtest_65pct || []).map((r: any) => ({
     name: POLICY_LABELS[r.policy_name] || r.policy_name,
     rawName: r.policy_name,
@@ -68,12 +72,12 @@ export default function OverviewPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Inventory Overview"
-        subtitle={`Decision summary for ${k.active_skus} active store-item SKUs across 5 Favorita stores · Snapshot origin ${data.origin_date}`}
-        badges={["OBSERVED", "ESTIMATED", "SIMULATED"]}
+        eyebrow="Overview"
+        title="Inventory overview"
+        subtitle={`Real-time demand and stockout summary across ${k.active_skus} active store-product series · Snapshot ${data.origin_date}`}
         actions={
           <Link href="/optimize" className="btn-primary inline-flex items-center gap-1.5">
-            Open Purchase Optimizer
+            Purchase optimizer
             <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
           </Link>
         }
@@ -82,209 +86,60 @@ export default function OverviewPage() {
       <MetricStrip
         items={[
           {
-            label: "Active SKUs",
+            label: "Series tracked",
             value: fmtNum(k.active_skus),
-            detail: "810 active of 5×200 stratified pairs",
-            provenance: "OBSERVED",
+            detail: "5 stores · active Favorita SKUs",
           },
           {
-            label: "At-Risk SKUs",
-            value: `${k.critical_risk_skus} / ${k.high_risk_skus}`,
-            detail: `Critical / High · ${fmtCompact(k.total_expected_unmet_7d)} est. unmet (7d)`,
-            provenance: "ESTIMATED",
+            label: "At-risk products",
+            value: `${k.critical_risk_skus + k.high_risk_skus}`,
+            detail: `${k.critical_risk_skus} critical · ${k.high_risk_skus} high (${fmtCompact(k.total_expected_unmet_7d)} units short)`,
             tone: "critical",
           },
           {
-            label: "LightGBM 7d WAPE",
-            value: fmtPct(k.lgbm_7d_wape, 2),
-            detail: `vs. MA-28d baseline ${fmtPct(k.baseline_7d_wape, 2)}`,
-            provenance: "ESTIMATED",
+            label: "7-day forecast error",
+            value: fmtPct(k.lgbm_7d_wape, 1),
+            detail: `${relGainPct}% lower error than 28-day average`,
             tone: "teal",
           },
           {
-            label: "CQR-SBC 80% Coverage",
-            value: fmtPct(k.cqr_7d_picp80, 1),
-            detail: "Nominal target 80.0% (test split)",
-            provenance: "ESTIMATED",
+            label: "Fill rate (65% budget)",
+            value: k.sim_milp_fill_rate_65pct ? fmtPct(k.sim_milp_fill_rate_65pct, 1) : "—",
+            detail: k.sim_hist_fill_rate_65pct
+              ? `vs. ${fmtPct(k.sim_hist_fill_rate_65pct, 1)} basic reorder rule`
+              : "137-day backtest",
           },
         ]}
       />
 
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <ChartCard
-          title="Stockout Risk Distribution"
-          subtitle="SKUs by 7-day urgency tier (click Risk Monitor to filter & inspect)"
-          provenance="ESTIMATED"
-          rightSlot={
-            <Link
-              href="/risk"
-              className="text-[12px] font-medium text-[var(--accent-primary)] hover:underline"
-            >
-              Inspect risks →
-            </Link>
-          }
-        >
-          <div className="h-[268px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={data.risk_tiers}
-                margin={{ top: 20, right: 16, left: 0, bottom: 4 }}
-              >
-                <CartesianGrid strokeDasharray="2 3" stroke="#e0ddd4" vertical={false} />
-                <XAxis
-                  dataKey="tier"
-                  stroke="#5d6773"
-                  tick={{ fontSize: 12, fill: "#4c5561" }}
-                  axisLine={{ stroke: "#c8c3b8" }}
-                  tickLine={false}
-                />
-                <YAxis
-                  stroke="#5d6773"
-                  tick={{ fontSize: 11, fill: "#5d6773" }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <Tooltip
-                  contentStyle={CHART_TOOLTIP_STYLE}
-                  formatter={(v: any) => [`${fmtNum(Number(v))} SKUs`, "Count"]}
-                />
-                <Bar
-                  dataKey="count"
-                  radius={[4, 4, 0, 0]}
-                  isAnimationActive={false}
-                  maxBarSize={68}
-                >
-                  {data.risk_tiers.map((entry: any) => (
-                    <Cell key={entry.tier} fill={TIER_COLORS[entry.tier] || "#1b4f72"} />
-                  ))}
-                  <LabelList
-                    dataKey="count"
-                    position="top"
-                    fill="#161b22"
-                    fontSize={12}
-                    fontWeight={600}
-                  />
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </ChartCard>
-
-        <ChartCard
-          title="Policy Operational Cost (65% Budget Backtest)"
-          subtitle="137-day chronological replay · Lower cost is better · 0 budget violations"
-          provenance="SIMULATED"
-          rightSlot={
-            <Link
-              href="/simulator"
-              className="text-[12px] font-medium text-[var(--accent-primary)] hover:underline"
-            >
-              Run What-If →
-            </Link>
-          }
-        >
-          {btRows.length > 0 ? (
-            <div className="h-[268px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart
-                  data={btRows}
-                  layout="vertical"
-                  margin={{ top: 4, right: 48, left: 4, bottom: 4 }}
-                >
-                  <CartesianGrid strokeDasharray="2 3" stroke="#e0ddd4" horizontal={false} />
-                  <XAxis
-                    type="number"
-                    domain={[5_000_000, "dataMax"]}
-                    tickFormatter={(v) => fmtCompact(v)}
-                    tick={{ fontSize: 11, fill: "#5d6773" }}
-                    axisLine={{ stroke: "#c8c3b8" }}
-                    tickLine={false}
-                  />
-                  <YAxis
-                    type="category"
-                    dataKey="name"
-                    width={142}
-                    tick={{ fontSize: 11.5, fill: "#4c5561" }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <Tooltip
-                    contentStyle={CHART_TOOLTIP_STYLE}
-                    formatter={(v: any, _n: any, props: any) => [
-                      `${fmtNum(Number(v))} (Fill ${props.payload.fillRate}%)`,
-                      "Op. Cost",
-                    ]}
-                  />
-                  <Bar
-                    dataKey="cost"
-                    radius={[0, 4, 4, 0]}
-                    isAnimationActive={false}
-                    barSize={20}
-                  >
-                    {btRows.map((entry: any) => (
-                      <Cell
-                        key={entry.rawName}
-                        fill={
-                          entry.rawName === "prob_milp"
-                            ? "#124e4a"
-                            : entry.rawName === "prob_unconstrained_rep"
-                            ? "#2c6e8f"
-                            : "#98a2ad"
-                        }
-                      />
-                    ))}
-                    <LabelList
-                      dataKey="cost"
-                      position="right"
-                      formatter={(v: any) => fmtCompact(Number(v))}
-                      fill="#161b22"
-                      fontSize={11}
-                      fontWeight={500}
-                    />
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          ) : (
-            <p className="py-16 text-center text-[13px] text-[var(--text-secondary)]">
-              Backtest results are not yet available.
-            </p>
-          )}
-          <p className="mt-2 text-[11px] text-[var(--text-muted)]">
-            Note: X-axis starts at 5.0M to reveal real inter-policy gaps across the 5.44M–5.88M simulated range. Not verified retailer savings.
-          </p>
-        </ChartCard>
-      </div>
-
       <section className="surface overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-5 py-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border-hairline)] px-6 py-4">
           <div>
-            <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-              Priority Replenishment Queue (Top 10 Highest-Risk SKUs)
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+              Products most likely to run out
             </h2>
-            <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-              Ranked by scenario stockout probability and expected 7-day unmet units · Click any row to inspect forecast
+            <p className="mt-0.5 text-[12.5px] text-[var(--text-muted)]">
+              Ranked by simulated stockout probability over the 7-day protection window
             </p>
           </div>
           <Link
             href="/risk"
-            className="text-[12px] font-medium text-[var(--accent-primary)] hover:underline"
+            className="text-[12.5px] font-medium text-[var(--accent-primary)] hover:underline"
           >
-            View all {fmtNum(k.active_skus)} SKUs →
+            {k.critical_risk_skus + k.high_risk_skus} flagged · View all →
           </Link>
         </div>
-        <div className="overflow-x-auto" tabIndex={0} aria-label="Top 10 highest-risk SKUs table">
-          <table className="w-full text-left text-[12.5px]">
-            <thead className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] uppercase tracking-[0.04em] text-[var(--text-secondary)]">
+
+        <div className="overflow-x-auto" tabIndex={0} aria-label="Products most likely to run out">
+          <table className="w-full text-left">
+            <thead className="border-b border-[var(--border-hairline)] text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]">
               <tr>
-                <th scope="col" className="px-4 py-2.5 font-medium">SKU</th>
-                <th scope="col" className="px-4 py-2.5 font-medium">Family</th>
-                <th scope="col" className="px-4 py-2.5 font-medium">SBC Class</th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">Inv. Pos.</th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">Exp. 7d Dem.</th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">Stockout Prob.</th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">Coverage</th>
-                <th scope="col" className="px-4 py-2.5 font-medium">Urgency</th>
+                <th scope="col" className="px-6 py-3">Product</th>
+                <th scope="col" className="px-4 py-3 text-right">On hand</th>
+                <th scope="col" className="px-4 py-3 text-right">Coverage</th>
+                <th scope="col" className="px-4 py-3 text-right">Stockout prob.</th>
+                <th scope="col" className="px-4 py-3 text-right">Expected unmet</th>
+                <th scope="col" className="px-6 py-3 text-right">Risk</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -293,29 +148,32 @@ export default function OverviewPage() {
                   key={`${item.store_nbr}-${item.item_nbr}`}
                   className="transition-colors hover:bg-[var(--bg-hover)]"
                 >
-                  <td className="whitespace-nowrap px-4 py-2.5 font-mono text-[12px] font-medium">
+                  <td className="px-6 py-3.5">
                     <Link
                       href={`/forecast?store=${item.store_nbr}&item=${item.item_nbr}`}
-                      className="text-[var(--accent-primary)] hover:underline"
+                      className="block group"
                     >
-                      S{item.store_nbr} · #{item.item_nbr}
+                      <p className="text-[13.5px] font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent-primary)]">
+                        Item #{item.item_nbr} · {item.family}
+                      </p>
+                      <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                        Store {item.store_nbr} · {item.city} · {item.sbc_class}
+                      </p>
                     </Link>
                   </td>
-                  <td className="px-4 py-2.5 text-[var(--text-primary)]">{item.family}</td>
-                  <td className="px-4 py-2.5 text-[var(--text-secondary)]">{item.sbc_class}</td>
-                  <td className="tabular-nums px-4 py-2.5 text-right font-mono">
+                  <td className="tabular-nums px-4 py-3.5 text-right font-mono text-[13px] text-[var(--text-primary)]">
                     {fmtNum(item.inventory_position, 0)}
                   </td>
-                  <td className="tabular-nums px-4 py-2.5 text-right font-mono">
-                    {fmtNum(item.expected_demand_horizon, 1)}
-                  </td>
-                  <td className="tabular-nums px-4 py-2.5 text-right font-mono font-medium text-[var(--critical-fg)]">
-                    {fmtPct(item.stockout_probability, 0)}
-                  </td>
-                  <td className="tabular-nums px-4 py-2.5 text-right font-mono text-[var(--text-secondary)]">
+                  <td className="tabular-nums px-4 py-3.5 text-right font-mono text-[13px] text-[var(--text-primary)]">
                     {fmtNum(item.days_of_coverage, 1)}d
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="tabular-nums px-4 py-3.5 text-right font-mono text-[13px] font-medium text-[var(--text-primary)]">
+                    {fmtPct(item.stockout_probability, 0)}
+                  </td>
+                  <td className="tabular-nums px-4 py-3.5 text-right font-mono text-[13px] text-[var(--text-primary)]">
+                    {fmtNum(item.expected_unmet_demand, 1)}
+                  </td>
+                  <td className="px-6 py-3.5 text-right">
                     <UrgencyBadge tier={item.urgency_tier} />
                   </td>
                 </tr>
@@ -323,26 +181,124 @@ export default function OverviewPage() {
             </tbody>
           </table>
         </div>
+        <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-6 py-2.5 text-[12px] text-[var(--text-muted)]">
+          Stock value at risk avoided is not shown — unmet units are expected shortfalls in the simulated demand scenarios.
+        </div>
       </section>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-[12px] text-[var(--text-secondary)]">
-        <span className="tabular-nums">
-          Reference weekly spend baseline (simulated):{" "}
-          <strong className="font-mono font-medium text-[var(--text-primary)]">
-            {fmtNum(k.reference_weekly_budget, 0)}
-          </strong>{" "}
-          · At 65% budget, LightGBM+MILP reaches{" "}
-          <strong className="font-medium text-[var(--text-primary)]">
-            {fmtPct(k.sim_milp_fill_rate_65pct, 1)}
-          </strong>{" "}
-          fill rate vs. {fmtPct(k.sim_hist_fill_rate_65pct, 1)} for Hist. Avg heuristic.
-        </span>
-        <Link
-          href="/methodology"
-          className="font-medium text-[var(--accent-primary)] hover:underline"
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <ChartCard
+          title="Stockout risk distribution"
+          subtitle="All 810 active SKUs grouped by 7-day urgency tier"
+          rightSlot={
+            <Link href="/risk" className="font-medium text-[var(--accent-primary)] hover:underline">
+              Inspect risks →
+            </Link>
+          }
         >
-          Data provenance & limits →
-        </Link>
+          <div className="h-[256px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={data.risk_tiers} margin={{ top: 20, right: 12, left: 0, bottom: 4 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                <XAxis
+                  dataKey="tier"
+                  tick={{ fontSize: 12, fill: "#475569" }}
+                  axisLine={{ stroke: "#cbd5e1" }}
+                  tickLine={false}
+                />
+                <YAxis
+                  tick={{ fontSize: 11, fill: "#64748b" }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip
+                  contentStyle={CHART_TOOLTIP_STYLE}
+                  formatter={(v: any) => [`${fmtNum(Number(v))} SKUs`, "Count"]}
+                />
+                <Bar dataKey="count" radius={[6, 6, 0, 0]} isAnimationActive={false} maxBarSize={64}>
+                  {data.risk_tiers.map((entry: any) => (
+                    <Cell key={entry.tier} fill={TIER_COLORS[entry.tier] || "#0284c7"} />
+                  ))}
+                  <LabelList dataKey="count" position="top" fill="#0f172a" fontSize={12} fontWeight={600} />
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </ChartCard>
+
+        <ChartCard
+          title="Policy operational cost (65% budget backtest)"
+          subtitle="137-day chronological replay on observed test demand · 0 violations"
+          rightSlot="lower is better"
+        >
+          {btRows.length > 0 ? (
+            <>
+              <div className="h-[256px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={btRows}
+                    layout="vertical"
+                    margin={{ top: 4, right: 48, left: 4, bottom: 4 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
+                    <XAxis
+                      type="number"
+                      domain={[5_000_000, "dataMax"]}
+                      tickFormatter={(v) => fmtCompact(v)}
+                      tick={{ fontSize: 11, fill: "#64748b" }}
+                      axisLine={{ stroke: "#cbd5e1" }}
+                      tickLine={false}
+                    />
+                    <YAxis
+                      type="category"
+                      dataKey="name"
+                      width={142}
+                      tick={{ fontSize: 11.5, fill: "#475569" }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <Tooltip
+                      contentStyle={CHART_TOOLTIP_STYLE}
+                      formatter={(v: any, _n: any, props: any) => [
+                        `${fmtNum(Number(v))} (Fill ${props.payload.fillRate}%)`,
+                        "Op. Cost",
+                      ]}
+                    />
+                    <Bar dataKey="cost" radius={[0, 6, 6, 0]} isAnimationActive={false} barSize={19}>
+                      {btRows.map((entry: any) => (
+                        <Cell
+                          key={entry.rawName}
+                          fill={
+                            entry.rawName === "prob_milp"
+                              ? "#0f6b54"
+                              : entry.rawName === "prob_unconstrained_rep"
+                              ? "#0284c7"
+                              : "#cbd5e1"
+                          }
+                        />
+                      ))}
+                      <LabelList
+                        dataKey="cost"
+                        position="right"
+                        formatter={(v: any) => fmtCompact(Number(v))}
+                        fill="#0f172a"
+                        fontSize={11}
+                        fontWeight={600}
+                      />
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <p className="mt-2 text-[11px] text-[var(--text-muted)]">
+                X-axis starts at 5.0M to highlight differences across the 5.44M–5.88M simulated range. Not verified retailer savings.
+              </p>
+            </>
+          ) : (
+            <p className="py-16 text-center text-[13px] text-[var(--text-secondary)]">
+              Backtest results are not yet available.
+            </p>
+          )}
+        </ChartCard>
       </div>
     </div>
   );

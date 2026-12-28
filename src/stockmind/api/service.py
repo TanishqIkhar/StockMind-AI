@@ -24,7 +24,12 @@ from stockmind.features.engineering import (
     build_cumulative_dataset,
     get_feature_columns,
 )
-from stockmind.optimization.milp import solve_budget_milp
+from stockmind.optimization.milp import (
+    _expected_sku_cost,
+    repair_orders_to_budget,
+    solve_budget_milp,
+    solve_unconstrained_newsvendor,
+)
 from stockmind.optimization.params import build_sku_parameters
 from stockmind.optimization.risk import estimate_sku_risk
 from stockmind.optimization.scenarios import quantiles_to_scenarios
@@ -514,16 +519,20 @@ class StockMindService:
         pr = self.prob_7d if horizon_days == 7 else self.prob_14d
         pt = self.point_7d if horizon_days == 7 else self.point_14d
         fc_rows: list[dict[str, Any]] = []
+        sku_accuracy: dict[str, Any] | None = None
         if pr is not None:
             sub = pr[(pr["store_nbr"] == store_nbr) & (pr["item_nbr"] == item_nbr)].sort_values("origin_date").copy()
             if pt is not None:
+                pt_cols = ["origin_date", "pred_lightgbm_point", "pred_moving_avg_28d"]
+                if "pred_seasonal_naive" in pt.columns:
+                    pt_cols.append("pred_seasonal_naive")
                 sub_pt = pt[
                     (pt["store_nbr"] == store_nbr)
                     & (pt["item_nbr"] == item_nbr)
                     & (pt["split"] == "test")
-                ][["origin_date", "pred_lightgbm_point", "pred_moving_avg_28d"]].copy()
+                ][pt_cols].copy()
                 # Avoid _x/_y collision when prob parquet already carries pred_lightgbm_point
-                drop_cols = [c for c in ("pred_lightgbm_point", "pred_moving_avg_28d") if c in sub.columns]
+                drop_cols = [c for c in ("pred_lightgbm_point", "pred_moving_avg_28d", "pred_seasonal_naive") if c in sub.columns]
                 if drop_cols:
                     sub = sub.drop(columns=drop_cols)
                 sub = sub.merge(sub_pt, on="origin_date", how="left")
@@ -536,6 +545,7 @@ class StockMindService:
                         "actual_cum": _clean_float(r["target_cum"], 0.0, 2),
                         "lgbm_point": _clean_float(r.get("pred_lightgbm_point"), p50_val, 2),
                         "ma28_point": _clean_float(r.get("pred_moving_avg_28d"), 0.0, 2),
+                        "seasonal_naive": _clean_float(r.get("pred_seasonal_naive"), 0.0, 2),
                         "p10": _clean_float(r["lgbm_q10"], 0.0, 2),
                         "p25": _clean_float(r["lgbm_q25"], 0.0, 2),
                         "p50": p50_val,
@@ -545,6 +555,42 @@ class StockMindService:
                         "cqr_p90": _clean_float(r.get("cqr_sbc_q90"), _clean_float(r["lgbm_q90"]), 2),
                     }
                 )
+            if fc_rows:
+                actuals = np.array([row["actual_cum"] for row in fc_rows], dtype=float)
+                p50s = np.array([row["p50"] for row in fc_rows], dtype=float)
+                ma28s = np.array([row["ma28_point"] for row in fc_rows], dtype=float)
+                snaives = np.array([row["seasonal_naive"] for row in fc_rows], dtype=float)
+                denom = max(float(np.sum(np.abs(actuals))), 1e-6)
+                wape_p50 = float(np.sum(np.abs(actuals - p50s)) / denom)
+                wape_ma28 = float(np.sum(np.abs(actuals - ma28s)) / denom)
+                wape_snaive = float(np.sum(np.abs(actuals - snaives)) / denom)
+                improv_vs_snaive = ((wape_snaive - wape_p50) / wape_snaive) if wape_snaive > 1e-6 else 0.0
+                sku_accuracy = {
+                    "n_origins": len(fc_rows),
+                    "wape_p50": round(wape_p50, 4),
+                    "wape_ma28": round(wape_ma28, 4),
+                    "wape_seasonal_naive": round(wape_snaive, 4),
+                    "improvement_vs_naive": round(improv_vs_snaive, 4),
+                }
+
+        latest_fc = fc_rows[-1] if fc_rows else None
+        latest_summary = None
+        if latest_fc is not None:
+            iqr_approx = max(latest_fc["cqr_p90"] - latest_fc["cqr_p10"], 0.0)
+            std_approx = iqr_approx / 2.563  # normal equivalent width between 10th and 90th
+            cv_approx = (std_approx / latest_fc["p50"]) if latest_fc["p50"] > 0 else 0.0
+            latest_summary = {
+                "origin_date": latest_fc["origin_date"],
+                "target_end_date": latest_fc["target_end_date"],
+                "p10": latest_fc["p10"],
+                "p50": latest_fc["p50"],
+                "p90": latest_fc["p90"],
+                "cqr_p10": latest_fc["cqr_p10"],
+                "cqr_p90": latest_fc["cqr_p90"],
+                "actual_cum": latest_fc["actual_cum"],
+                "spread_p90_p10": round(iqr_approx, 2),
+                "cv_approx": round(cv_approx, 4),
+            }
 
         pt_meta = self._read_json("point_ml_results.json")
         top_feats = (
@@ -578,6 +624,8 @@ class StockMindService:
             "horizon_days": horizon_days,
             "history_daily": hist_tail.to_dict(orient="records"),
             "cumulative_forecasts_test": fc_rows,
+            "latest_quantile_summary": latest_summary,
+            "sku_test_accuracy": sku_accuracy,
             "lgbm_top_features_gain": top_feats,
             "shap_drivers": shap_info,
         }
@@ -606,18 +654,20 @@ class StockMindService:
             enforce_moq=req.enforce_moq,
         )
 
-        run_id = self.store.log_optimization(
-            origin_date=sel_date,
-            store_nbr=req.store_nbr,
-            budget=res.budget,
-            total_spend=res.total_spend,
-            budget_utilization=res.budget_utilization,
-            expected_total_cost=res.expected_total_cost,
-            shadow_price=res.budget_shadow_price,
-            solve_time_ms=res.solve_time_ms,
-            status=res.status,
-            params=req.model_dump(),
-        )
+        run_id: int | None = None
+        if req.persist:
+            run_id = self.store.log_optimization(
+                origin_date=sel_date,
+                store_nbr=req.store_nbr,
+                budget=res.budget,
+                total_spend=res.total_spend,
+                budget_utilization=res.budget_utilization,
+                expected_total_cost=res.expected_total_cost,
+                shadow_price=res.budget_shadow_price,
+                solve_time_ms=res.solve_time_ms,
+                status=res.status,
+                params=req.model_dump(),
+            )
 
         orders = res.orders_df.copy()
         ordered_count = int((orders["order_qty"] > 0).sum())
@@ -638,6 +688,71 @@ class StockMindService:
             .round(2)
             .to_dict(orient="records")
         )
+
+        # Compute apples-to-apples single-period policy comparison on identical scenarios & budget B
+        ip_arr = risk_df["inventory_position"].to_numpy(dtype=float)
+        c_arr = np.maximum(risk_df["unit_cost"].to_numpy(dtype=float), 1e-6)
+        h_arr = np.maximum(risk_df["overage_cost_cycle"].to_numpy(dtype=float), 0.0)
+        p_arr = np.maximum(risk_df["stockout_penalty"].to_numpy(dtype=float), 0.0)
+        lt_arr = risk_df["lead_time_days"].to_numpy(dtype=float)
+        tr_arr = risk_df["train_mean_daily"].to_numpy(dtype=float)
+        p50_arr = risk_df["pred_p50"].to_numpy(dtype=float)
+        total_exp_dem = float(np.sum(np.mean(scenarios, axis=1)))
+
+        def _eval_single_period(code: str, label: str, q_vec: np.ndarray) -> dict[str, Any]:
+            tot_cost = 0.0
+            tot_unmet = 0.0
+            for idx_i in range(len(ip_arr)):
+                tc, _, _ = _expected_sku_cost(
+                    q_vec[idx_i], ip_arr[idx_i], scenarios[idx_i], h_arr[idx_i], p_arr[idx_i], c_arr[idx_i], 0.0
+                )
+                tot_cost += tc
+                tot_unmet += float(np.mean(np.maximum(scenarios[idx_i] - (ip_arr[idx_i] + q_vec[idx_i]), 0.0)))
+            sp = float(np.dot(c_arr, q_vec))
+            fill = max(0.0, 1.0 - (tot_unmet / max(total_exp_dem, 1e-9)))
+            return {
+                "code": code,
+                "label": label,
+                "expected_cost": round(tot_cost, 2),
+                "spend": round(sp, 2),
+                "expected_fill_rate": round(fill, 4),
+                "expected_unmet": round(tot_unmet, 1),
+            }
+
+        q_hist = repair_orders_to_budget(
+            np.maximum(tr_arr * (lt_arr + req.horizon_days + 1.0) - ip_arr, 0.0),
+            c_arr,
+            req.budget,
+            integer_orders=req.integer_orders,
+        )
+        q_p50 = repair_orders_to_budget(
+            np.maximum(p50_arr - ip_arr, 0.0),
+            c_arr,
+            req.budget,
+            integer_orders=req.integer_orders,
+        )
+        q_nv_raw = solve_unconstrained_newsvendor(
+            ip_arr, scenarios, h_arr, p_arr, c_arr, integer_orders=req.integer_orders, alpha=0.0
+        )
+        q_nv = repair_orders_to_budget(
+            q_nv_raw, c_arr, req.budget, integer_orders=req.integer_orders
+        )
+        # Map MILP order_qty back in risk_df row order
+        milp_map = orders.set_index(["store_nbr", "item_nbr"])["order_qty"]
+        q_milp_arr = np.array(
+            [float(milp_map.loc[(int(s), int(it))]) for s, it in zip(risk_df["store_nbr"], risk_df["item_nbr"])],
+            dtype=float,
+        )
+
+        policy_cmp = [
+            _eval_single_period("H0", "Hist. average + fixed reorder heuristic", q_hist),
+            _eval_single_period("P1", "Point median (P50) forecast, repaired", q_p50),
+            _eval_single_period("NV", "Quantile newsvendor, independent + repaired", q_nv),
+            _eval_single_period("MILP", "Quantile scenarios + exact budget MILP", q_milp_arr),
+        ]
+        best_cost = min(float(row["expected_cost"]) for row in policy_cmp)
+        for row in policy_cmp:
+            row["is_best"] = bool(float(row["expected_cost"]) <= best_cost + 1e-6)
 
         return {
             "run_id": run_id,
@@ -670,6 +785,7 @@ class StockMindService:
             "constraints_checked": res.constraints_checked,
             "allocation_by_family": fam_alloc,
             "allocation_by_sbc": sbc_alloc,
+            "policy_comparison": policy_cmp,
             "recommendations": orders.to_dict(orient="records"),
         }
 
@@ -740,16 +856,17 @@ class StockMindService:
         backtest = self._read_json("backtest_results.json")
         sensitivity = self._read_json("sensitivity_results.json")
 
-        # Rolling residual drift proxy: compare Val WAPE vs Test WAPE & monthly test bias
-        drift_rows: list[dict[str, Any]] = []
-        if self.point_7d is not None:
-            t_df = self.point_7d[self.point_7d["split"] == "test"].copy()
+        def _compute_monthly_drift(pt_df: pd.DataFrame | None) -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            if pt_df is None:
+                return rows
+            t_df = pt_df[pt_df["split"] == "test"].copy()
             t_df["month"] = t_df["origin_date"].dt.to_period("M").astype(str)
             for month, g in t_df.groupby("month", sort=True):
                 y = g["target_cum"].to_numpy(dtype=float)
                 p = g["pred_lightgbm_point"].to_numpy(dtype=float)
                 w = float(np.sum(np.abs(y - p)) / max(np.sum(np.abs(y)), 1e-9))
-                drift_rows.append(
+                rows.append(
                     {
                         "month": month,
                         "wape": round(w, 4),
@@ -758,6 +875,10 @@ class StockMindService:
                         "n_rows": int(len(g)),
                     }
                 )
+            return rows
+
+        drift_rows = _compute_monthly_drift(self.point_7d)
+        drift_rows_14d = _compute_monthly_drift(self.point_14d)
 
         return {
             "provenance": {
@@ -773,6 +894,7 @@ class StockMindService:
             "backtest": backtest,
             "sensitivity": sensitivity,
             "monthly_test_drift_7d": drift_rows,
+            "monthly_test_drift_14d": drift_rows_14d,
         }
 
     def get_methodology_summary(self) -> dict[str, Any]:

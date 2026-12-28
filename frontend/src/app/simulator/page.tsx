@@ -29,10 +29,10 @@ import {
 } from "@/components/UI";
 
 const LINE_COLORS: Record<string, string> = {
-  hist_avg: "#9b1c1c",
-  point_lgbm: "#b45309",
-  prob_unconstrained_rep: "#2c6e8f",
-  prob_milp: "#124e4a",
+  hist_avg: "#dc2626",
+  point_lgbm: "#d97706",
+  prob_unconstrained_rep: "#0284c7",
+  prob_milp: "#0f6b54",
 };
 
 export default function SimulatorPage() {
@@ -153,9 +153,9 @@ export default function SimulatorPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="What-If Inventory Simulator"
+        eyebrow="Scenario Stress Test"
+        title="What-if inventory simulator"
         subtitle="Chronological 137-day replay on observed Favorita test demand — stress-test policies against budget caps, demand shocks, supplier delays & cost ratios"
-        badges={["USER_INPUT", "OBSERVED", "SIMULATED"]}
       />
 
       <form onSubmit={handleRun} className="surface p-5">
